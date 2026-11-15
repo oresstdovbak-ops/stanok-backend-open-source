@@ -1,0 +1,5 @@
+-- No-op: ця міграція мала додати "adsEngagedVisitEventSentAt", але колонку вже додала
+-- 20260916092515_add_guest_converted_at (обидві правки згенеровано з того самого спільного
+-- schema.prisma майже одночасно двома паралельними сесіями). Позначено --applied у реальній
+-- БД (migrate resolve) — тут лишено порожнім, щоб shadow-DB replay (prisma migrate dev) більше
+-- не падав на "column already exists" при відтворенні історії міграцій з нуля.

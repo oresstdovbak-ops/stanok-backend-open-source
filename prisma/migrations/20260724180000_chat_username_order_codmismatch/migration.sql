@@ -1,0 +1,2 @@
+ALTER TABLE "Chat" ADD COLUMN "igUsername" TEXT;
+ALTER TABLE "Order" ADD COLUMN "codMismatch" BOOLEAN NOT NULL DEFAULT false;

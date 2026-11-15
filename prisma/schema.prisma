@@ -1,0 +1,1169 @@
+// Схема бази даних. Мультитенантна: кожен власник CRM — окремий Business.
+// Існуючі дані (Product/Chat/Order/Integration) прив'язані до businessId.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Business {
+  id                        String    @id @default(cuid())
+  name                      String
+  // Реєстрація/логін/відновлення пароля тепер приймають ОДИН контакт замість обов'язкового
+  // email — email, phone і telegramUsername взаємно необов'язкові (рівно одне з трьох
+  // заповнюється при реєстрації, lib/contact.js classifyContact), але Prisma не вміє
+  // "хоч одне з трьох NOT NULL" на рівні схеми — це перевіряє routes/auth.js. Усі три
+  // @unique-nullable: Postgres дозволяє скільки завгодно NULL в унікальному індексі, тож
+  // порожні поля одне одному не заважають.
+  email                     String?   @unique
+  // Телефон — лише як контакт (для майбутнього ручного зв'язку з неактивними реєстраціями),
+  // САМ ПО СОБІ не доставляє код відновлення пароля — немає безкоштовного SMS-каналу
+  // (обговорено з власником 2026-08-24). Якщо власник хоче відновлювати пароль без email,
+  // йому все одно треба підтвердити Telegram (telegramChatId нижче).
+  phone                     String?   @unique
+  // Юзернейм, введений при реєстрації (@без-собаки, як типізовано) — ЩЕ НЕ підтверджений,
+  // сам собою не дає боту права писати цьому акаунту (обмеження Telegram: бот не може
+  // першим писати тому, хто з ним не заговорив). Показується в UI, поки не підтверджено.
+  telegramUsername          String?   @unique
+  // chat_id, отриманий, коли власник реально натиснув Start у боті платформи за посиланням
+  // з telegramLinkCode (lib/platformAuthBot.js, webhooks/telegram.js) — ЛИШЕ це поле означає
+  // "можна писати", telegramUsername вище — ні.
+  telegramChatId            String?   @unique
+  // Одноразовий код для посилання t.me/<бот>?start=<код> — генерується при реєстрації через
+  // Telegram чи запиті прив'язки з Налаштувань, гаситься (null) одразу після підтвердження
+  // в webhooks/telegram.js, щоб той самий код не можна було перевикористати.
+  telegramLinkCode          String?   @unique
+  // Термін дії коду вище (30 хв від генерації) — без цього код, якщо колись просочився б
+  // (лог, скріншот, історія браузера), лишався б робочим НАЗАВЖДИ: хтось інший міг би
+  // натиснути Start за ним і прив'язати СВІЙ chat_id до чужого акаунту, перехопивши канал
+  // відновлення пароля. webhooks/telegram.js звіряє з цим полем перед прив'язкою.
+  telegramLinkCodeExpiresAt DateTime?
+  passwordHash              String
+  createdAt                 DateTime  @default(now())
+  // Гостьовий бізнес (реклама CRM, рішення власника 2026-09-13): заводиться МОВЧКИ при
+  // першому заході без токена в localStorage (POST /api/auth/guest), без email/phone/
+  // telegramUsername і з непридатним для входу випадковим passwordHash — людина одразу
+  // потрапляє в СПРАВЖНЮ робочу CRM (свій каталог/чати/замовлення, ізольовані від усіх
+  // інших гостей), а не бачить форму логіну ще до того, як щось побачила. isGuest=true, поки
+  // власник не "закріпить" акаунт контактом+паролем (POST /api/auth/complete-registration) —
+  // це і скидає прапорець, і зберігає вже введені гостем дані (той самий businessId, просто
+  // update, не create). Ніколи не логінити гостя за контактом/паролем — їх нема. Не
+  // конвертовані гостьові бізнеси прибирає нічний cron (index.js) через 14 днів.
+  isGuest                   Boolean   @default(false)
+  // Коли гість "закріпив" акаунт контактом+паролем (POST /api/auth/complete-registration
+  // ставить isGuest:false на ЦЬОМУ Ж рядку, без сліду, що він колись був гостем) — окреме
+  // поле навмисно, інакше момент конвертації губиться назавжди в ту саму мить, і адмін-панель
+  // не може порахувати "% гостей, що стали реальними клієнтами" (2026-09-16, розділення
+  // "Зареєстровані користувачі" і "Бізнес-гості" на /platform-admin). null, поки лишається
+  // гостем або якщо зареєструвався напряму (POST /register), без гостьового кроку.
+  guestConvertedAt         DateTime?
+  // "Не готовий реєструватись, але лиши номер" (2026-09-13, власник: гість, який щось реально
+  // робив і пішов, — це втрачений лід, а не просто цифра). Довільний текст (телефон/email/
+  // Telegram, як людина сама написала) — НЕ @unique і НІКОЛИ не бере участі в логіні/
+  // classifyContact: інакше один вкрадений номер назавжди заблокував би цей номер від
+  // реальної реєстрації будь-ким (і собою пізніше теж). Суто для ручного зв'язку власником
+  // (видно в /platform-admin) — жодної автоматичної розсилки.
+  softContact               String?
+  // Власник платформи вручну позначає "вже зв'язався" з цим лідом (2026-09-16, /platform-admin
+  // "Бізнес-гості — потрібен зв'язок") — щоб відрізнити нові непрочитані контакти (жовта позначка)
+  // від тих, кому вже подзвонили/написали (фіолетова), не гадаючи щоразу заново по всій таблиці.
+  // null = ще не зв'язувались. Ніяк не впливає на softContact саме по собі — лише на позначку.
+  softContactContactedAt   DateTime?
+  // Guard на дедуп Lead-події (lib/adConversions.js) — рівно раз на бізнес, той самий підхід,
+  // що adsActivationEventSentAt.
+  softLeadEventSentAt       DateTime?
+  // Найслабший рівень ліда — гість реально погортав CRM (не бот, не миттєвий відскок), але
+  // ще нічого не зробив (2026-09-16, власник хоче кампанію Value Optimization в Meta, де
+  // алгоритм сам розподіляє вагу між кількома подіями замість однієї "реєстрації"). Той самий
+  // guard-через-updateMany підхід, що й softLeadEventSentAt/adsActivationEventSentAt.
+  adsEngagedVisitEventSentAt DateTime?
+
+  // Кілька ПОВНІСТЮ автономних бізнесів одного й того ж реального власника (свій каталог,
+  // свої чати, свої інтеграції — нічого спільного, крім самого факту "та сама людина керує
+  // обома") — не мультитенантність в одному Business, а просто спосіб перемикатись між
+  // окремими Business-акаунтами з Налаштувань, без виходу й повторного логіну. Businesses з
+  // однаковим (не-null) ownerGroupId вважаються "своїми" одне для одного
+  // (routes/auth.js GET /linked-businesses, POST /switch-business/link-business) — генерується
+  // один раз при першому зв'язуванні, не @unique (навмисно багато рядків можуть його ділити).
+  ownerGroupId String?
+
+  // Підписка (routes/billing.js). trialEndsAt=null означає "ніколи не блокувати" — саме такий
+  // стан мають усі бізнеси, зареєстровані ДО цієї фічі (щоб її ввімкнення заднім числом нікого
+  // не заблокувало без явного рішення власника платформи). Нові реєстрації отримують
+  // trialEndsAt автоматично (routes/auth.js) — або LAUNCH_FREE_UNTIL з .env (спільна дата для
+  // всієї "хайп"-когорти, якщо власник хоче продовжити безкоштовний період усім разом), або
+  // дефолтні 30 днів (1 місяць) від дати реєстрації — рішення власника від 2026-09-05.
+  // subscriptionActive=true — реальна оплата підтверджена вебхуком монобанк-еквайрингу
+  // (lib/monobank.js, webhooks/monobank.js), гейт не діє незалежно від trialEndsAt.
+  trialEndsAt          DateTime?
+  subscriptionActive   Boolean   @default(false)
+  subscriptionRenewsAt DateTime?
+  // Останній invoiceId монобанку (перший платіж АБО останнє щомісячне списання) — довідково,
+  // для адмін-панелі/дебагу. Назва поля лишилась із часів LiqPay (2026-09-05: перейшли на
+  // монобанк-еквайринг), перейменовувати заради самого лише імені не стали, щоб не плодити
+  // зайву міграцію БД.
+  subscriptionOrderId  String?
+  // Монобанк НЕ списує щомісяця сам (на відміну від того, як спочатку задумувалось за
+  // прикладом LiqPay) — модель тут "гаманець": власник ОДИН раз вводить картку на сторінці
+  // оплати (createInvoiceWithCardSave, saveCardData), картка токенізується, і САМЕ НАША CRM
+  // (кроном, index.js) щомісяця сама ініціює повторне списання з цього токена
+  // (chargeWalletCard, initiationKind:"merchant" — без участі клієнта). monobankCardToken тут
+  // і зберігається; null, поки перший платіж ще не пройшов успішно.
+  monobankCardToken    String?
+  lastPaymentAt        DateTime?
+
+  // Атрибуція рекламних пікселів (Meta Conversions API + TikTok Events API) — реклама САМОЇ
+  // CRM для залучення нових бізнесів-клієнтів (не плутати з lib/adsaiClient.js — той шле
+  // продажі власника CRM його ВЛАСНИМ покупцям в окремий продукт AdsAI). Захоплюється на формі
+  // реєстрації (routes/auth.js), бо клік завжди трапляється РАНІШЕ за будь-яку подію нижче —
+  // потрібне для server-side подій, які стріляють значно пізніше (перший товар/замовлення,
+  // перша оплата підписки), коли браузерної сесії людини вже давно нема. Рішення власника
+  // 2026-09-10: градація ліда 10% (реєстрація) / 50% (перший товар/замовлення) / 100% (оплата) —
+  // lib/adConversions.js.
+  adsFbp                   String? // Meta _fbp кукі (браузерний ID)
+  adsFbc                   String? // Meta _fbc кукі / сконструйований з fbclid, якщо кукі ще нема
+  adsTtclid                String? // TikTok click id (для Events API)
+  adsClickIp               String? // IP на момент реєстрації — для якості match Meta/TikTok
+  adsClickUserAgent        String? // User-Agent на момент реєстрації
+  // Коли відправлено проміжну Activation-подію (перший товар АБО перше замовлення, залежно що
+  // раніше) — рівно один раз на бізнес; guard через updateMany (where: adsActivationEventSentAt
+  // null) у products.js/orders.js замість окремого SELECT перед записом.
+  adsActivationEventSentAt DateTime?
+
+  // Антифрод при реєстрації (lib/signupRisk.js) — захист від "ще один акаунт на ще один
+  // безкоштовний місяць". НЕ блокує реєстрацію й НЕ вкорочує тріал автоматично (рішення
+  // власника 2026-09-05: лише позначка для РУЧНОЇ перевірки на /platform-admin) — власник сам
+  // дивиться конкретні збіги (телефон/пошта/назва/telegram/товари/інтеграції зі СПИСКУ
+  // signupRiskFlags) і вирішує, чи це справді той самий продавець, що тікає від оплати, чи
+  // просто випадковий збіг. signupRiskFlags — масив { type, score, matchedBusinessId,
+  // matchedBusinessName, detail }, ідемпотентно перераховується щоразу заново (не
+  // накопичується) — див. lib/signupRisk.js evaluateSignupRisk(). Порівняння свідомо
+  // ПРОПУСКАЄ бізнеси з тим самим (не-null) ownerGroupId (це вже санкціонована фіча "кілька
+  // своїх бізнесів", не фрод) і isTest=true (власні тестові акаунти розробника).
+  signupRiskScore          Int       @default(0)
+  signupRiskFlags          Json?
+  signupRiskCheckedAt      DateTime?
+  // Власник платформи подивився збіги й вирішив, що це НЕ порушення — ігноруємо цей рахунок,
+  // ПОКИ score не виросте ще вище за той, що був на момент цього рішення (signupReviewIgnoredScore)
+  // — якщо потім з'явиться ЩЕ один, новий збіг (вищий score), картка знову зʼявиться на перевірку.
+  signupReviewIgnored      Boolean   @default(false)
+  signupReviewIgnoredScore Int       @default(0)
+
+  // Аватарка/лого бізнесу — data URL (base64), показується в сайдбарі замість дефолтної
+  // іконки. Необов'язкове — якщо не завантажене, фронт показує іконку-заглушку.
+  logoUrl                     String?
+  // "claude" (Jarvis, платний, надійніший) | "groq" (DUM-E, безкоштовний
+  // openai/gpt-oss-20b/Mistral) — дефолт для нових бізнесів "groq": малий бізнес не
+  // повинен розбиратись у різниці моделей одразу після реєстрації, а платна модель без
+  // підключеного власного ключа Anthropic (Налаштування → AI-асистент) все одно прозоро
+  // фолбечить на DUM-E (runJarvisTurn/getStructuredCompletion) — тож "claude" тут лише
+  // позначає намір власника підключити платний ключ, а не факт, що відповідає Claude.
+  aiProvider                  String  @default("groq")
+  // Мова інтерфейсу CRM: "uk" | "ru" | "en" — вибирається у вкладці "Налаштування"
+  language                    String  @default("uk")
+  // Автоматичний пуш залишків складу на платформи (services/stockPush.js, крон у index.js):
+  // вимкнено за замовчуванням — власник свідомо вмикає у Товари → «Склад на платформи».
+  // stockAutoPushPlatforms — масив типів ["prom","rozetka","kasta"], куди пушити.
+  stockAutoPush               Boolean @default(false)
+  stockAutoPushPlatforms      Json?
+  // Що ставити на Prom у "наявність" товару, коли залишок у CRM = 0 (services/prom.js,
+  // presenceFields): "not_available" (немає в наявності, за замовчуванням) або "order"
+  // (під замовлення — товар лишається доступним для покупки).
+  stockZeroPresence           String  @default("not_available")
+  // Автоповідомлення клієнту одразу після створення ТТН (create_ttn) — опційно, вимкнено
+  // за замовчуванням. Шаблон підтримує плейсхолдер {{ttn}}.
+  autoShipMessageEnabled      Boolean @default(false)
+  autoShipMessageTemplate     String  @default("Вітаю! Ваше замовлення відправлено, ось номер для відстеження: {{ttn}}. Гарного дня!")
+  // Те саме, але для замовлень від дроперів/партнерів (Chat.category === "partner") —
+  // окремий toggle і шаблон, незалежні від клієнтського вище; можуть бути увімкнені разом.
+  autoShipDropMessageEnabled  Boolean @default(false)
+  autoShipDropMessageTemplate String  @default("Вітаю! ТТН по твоєму замовленню: {{ttn}}. Гарного дня!")
+  // Автозвіт: накопичувальний .xlsx з усіма замовленнями/фінансами/статистикою по місяцях.
+  // "off" — вимкнено (лише ручне завантаження кнопкою), "local" — сам перезаписує файл на
+  // диску за autoReportPath за розкладом (тільки в desktop-застосунку, бекенд має доступ до
+  // локальної файлової системи власника).
+  autoReportMode              String  @default("off")
+  autoReportPath              String?
+
+  // Автозвіт по ЛІДАХ: скільки написали з кожної платформи й скільки з них купили —
+  // окрема таблиця (Excel/Google Sheets на вибір), не плутати з фінансовим autoReport вище.
+  // "off" — вимкнено (лише ручне завантаження кнопкою), "local" — .xlsx на диску за
+  // leadsReportPath (desktop-застосунок), "sheets" — лист "Ліди" у тій самій Google-таблиці,
+  // що й фінансовий звіт (підключення google_sheets спільне).
+  leadsReportEnabled     Boolean  @default(false)
+  leadsReportMode        String   @default("off")
+  leadsReportPath        String?
+  // Які платформи входять у звіт: ["instagram","telegram","prom","olx"]. Порожній масив
+  // означає "всі" (звіт завжди має хоч щось покривати, а на фронті чекбокси всі ввімкнені).
+  leadsReportPlatforms   String[] @default(["instagram", "telegram", "prom", "olx"])
+  // true — писати окремий .xlsx на кожну обрану платформу (wardrobe-crm-ліди-instagram.xlsx
+  // тощо) в ту саму папку; false (за замовчуванням) — один файл з усіма платформами рядками.
+  leadsReportPerPlatform Boolean  @default(false)
+  // Період звіту по лідах у днях: 7 (тиждень), 30 (місяць), 90 (квартал), 0 — вся історія.
+  // "Написало" = чати з повідомленнями за цей період; "Купило" = серед них ті, хто купив.
+  leadsReportDays        Int      @default(30)
+  // Денна розбивка: "combined" — всі платформи разом (Дата | Написало | Купило);
+  // "perPlatform" — по кожній платформі окремо (колонки на платформу).
+  leadsReportDailyMode   String   @default("combined")
+
+  // ФОП — не обов'язково для кожного продавця, тому вимкнено за замовчуванням і нічого не
+  // рахується, поки власник сам не увімкне в Налаштуваннях. group "2" — фіксований щомісячний
+  // єдиний податок; group "3" — % від доходу (5% без ПДВ або 3% з ПДВ). ЄСВ — окремий
+  // обов'язковий щомісячний внесок, спільний для ОБОХ груп (не залежить від group).
+  // null у fopFixedTaxMonthly/fopEsvMonthly означає "не задано вручну — рахувати за поточною
+  // державною сумою" (константи FOP_GROUP2_DEFAULT_TAX/FOP_ESV_DEFAULT в orders.js, бо мінімалку
+  // й ставки міняють раз чи двічі на рік — власник може перезаписати конкретною сумою сам).
+  fopEnabled         Boolean @default(false)
+  fopGroup           String? // "2" | "3" — має сенс лише коли fopEnabled
+  fopFixedTaxMonthly Int? // група 2: фіксований єдиний податок, грн/міс
+  fopEsvMonthly      Int? // ЄСВ, грн/міс — обов'язковий для обох груп
+  fopTaxRate         Float   @default(5) // група 3: % від доходу
+
+  // Ручна позначка "перевірений бізнес" на Ринку — не рахується автоматично (на відміну від
+  // рейтингу з MarketplaceReview), виставляється власником платформи вручну (POST
+  // /api/admin/verify-business, доступ лише з пошти в ADMIN_EMAIL) — для бізнесів, що
+  // зайшли на платформу від початку й уже відомі як надійні, поки в них ще нема відгуків.
+  verified   Boolean   @default(false)
+  verifiedAt DateTime?
+
+  // Оновлюється (throttled, не частіше раз на годину) у requireAuth (lib/auth.js) при
+  // кожному авторизованому запиті — і від власника, і від менеджера (той же businessId).
+  // Це РЕАЛЬНА активність користування CRM, а не лише момент логіну — тому "активний
+  // користувач" на платформ-адмін-панелі (routes/platformAdmin.js) означає "хтось із цього
+  // бізнесу відкривав CRM за останні N днів", а не "залогінився хоч раз колись".
+  lastLoginAt DateTime?
+
+  // Ручна позначка "це тестовий/QA-акаунт розробника, не реальний користувач" — виставляється
+  // вручну на платформ-адмін-панелі (PATCH /api/platform-admin/businesses/:id/test), щоб
+  // лічильник зареєстрованих/активних (routes/platformAdmin.js GET /stats) і таблиця
+  // бізнесів не змішували реальних клієнтів із власними тестовими реєстраціями розробника.
+  // Свідомо НЕ автовизначається за поштою/назвою на кожен запит — власник платформи бачить
+  // акаунт і вирішує сам (помилкова автоевристика могла б сховати реального клієнта).
+  isTest Boolean @default(false)
+
+  // Win-back нагадування неактивним клієнтам (services/winback.js, крон в index.js) — 0 =
+  // жодне ще не надіслано, 1/2/3 = найвищий поріг неактивності (7/14/30 днів без
+  // lastLoginAt), на який уже надіслано лист/Telegram. Скидається назад у 0, коли бізнес
+  // сам заходить у CRM (lastLoginAt оновлюється й опускається нижче 7 днів) — щоб наступний
+  // цикл неактивності знову почався зі стадії 1, а не "застряг" на 3.
+  winbackStage      Int       @default(0)
+  winbackLastSentAt DateTime?
+
+  // Журнал дій команди — вимкнено за замовчуванням (не всім потрібен, і це додаткові записи
+  // в БД), власник вмикає сам у Налаштуваннях → Безпека. Коли вимкнено, logActivity() у
+  // lib/activityLog.js нічого не пише.
+  activityLogEnabled   Boolean @default(false)
+  // Окрема вкладка "Детальна статистика" в сайдбарі (топ товарів, помісячне порівняння,
+  // ліди по платформах) — вимкнено за замовчуванням, як і Журнал дій вище; та сама ідея
+  // (додаткова вкладка, не всім потрібна за замовчуванням). Дані рахує GET /api/stats/detailed
+  // (routes/stats.js) лише коли вкладку реально відкрили — сам прапорець нічого не рахує.
+  detailedStatsEnabled Boolean @default(false)
+  // 2FA (TOTP) для входу власника — секрет генерується при налаштуванні (routes/twoFactor.js),
+  // twoFaEnabled стає true лише після того, як власник підтвердив перший код з застосунку-
+  // автентифікатора (щоб не заблокувати себе неправильно зісканованим QR).
+  twoFaEnabled         Boolean @default(false)
+  twoFaSecret          String?
+  twoFaTempSecret      String?
+
+  // Автоматизація: м'які AI-нагадування лідам, які "ще подумають" чи забронювали на
+  // далеку дату — вимкнено за замовчуванням, бо це РЕАЛЬНІ повідомлення реальним клієнтам
+  // без прямої команди власника щоразу. Стиль пишеться під тон власника (див.
+  // services/aiAutopilot.js, buildVoiceProfile).
+  aiNudgeEnabled                          Boolean   @default(false)
+  // Автопілот-відповіді по каналах у вкладці "Чати" — { instagram: true|false, telegram: ...,
+  // olx: ... } (Prom навмисно відсутній — chatMessaging.js не вміє відповідати в Prom). null/
+  // відсутній ключ = вимкнено для цього джерела. Кожне джерело власник вмикає окремо, свідомо.
+  aiAutopilotSources                      Json?
+  // Те саме, але для партнерських/дроп-чатів (Chat.category === "partner") — окремий прапорець,
+  // бо довіра/ризик там інші, ніж зі звичайним клієнтом; власник вмикає незалежно від
+  // aiAutopilotSources вище, той самий формат { instagram, telegram, olx }.
+  aiAutopilotDropSources                  Json?
+  // Вільний текст від власника: усе, що ШІ (автопілот/Jarvis) не може сам вичитати з даних
+  // CRM — реквізити рахунку ФОП для повної передоплати, чи працює бізнес по передоплаті (і
+  // скільки %) чи по накладеному платежу, манера спілкування, якщо її не видно з реальних
+  // повідомлень (buildVoiceSample у aiAutopilot.js) тощо. Ціни/дроп-ціни ШІ бере напряму з
+  // товарів (list_products), сюди їх дублювати не треба. Показується в Налаштуваннях біля
+  // перемикачів автопілота, щоб було зрозуміло, для чого саме це поле.
+  aiBusinessInfo                          String?   @db.Text
+  // Автоматичне ПЕРШЕ повідомлення новому клієнту (Налаштування → "Дані для ШІ") — окремо
+  // від AI-автопілота вище і від autoShipMessage: статичний текст (без участі ШІ), який
+  // надсилається одразу на ПЕРШЕ вхідне повідомлення в новому чаті — services/chatMessaging.js
+  // maybeSendAutoGreetMessage(), викликається з webhooks/instagram.js, webhooks/telegram.js,
+  // services/olx.js, services/promChat.js одразу після заведення чату. Працює навіть якщо
+  // автопілот для цього джерела вимкнено — це геть інша, значно простіша фіча.
+  // autoGreetPerPlatform: false (за замовч.) — один спільний autoGreetTemplate для всіх
+  // платформ, увімкнених у autoGreetPlatforms; true — свій текст під кожну платформу з
+  // autoGreetTemplates, а autoGreetPlatforms тоді позначає, ЯКІ платформи активні. Формат
+  // обох Json — { instagram, telegram, olx, prom }, той самий, що й у aiAutopilotSources.
+  autoGreetEnabled                        Boolean   @default(false)
+  autoGreetPerPlatform                    Boolean   @default(false)
+  autoGreetTemplate                       String    @default("Вітаємо! Дякуємо за повідомлення — відповімо найближчим часом.")
+  autoGreetPlatforms                      Json?
+  autoGreetTemplates                      Json?
+  // Куди дублювати "важливі" події (автопілот оформив ТТН, дроперу пора платити тощо) — крім
+  // дзвіночка в CRM (завжди пишеться), можна увімкнути показ прямо в чаті Jarvis і/або
+  // дублювання в особистий Telegram власника (ownerTelegramChatId нижче). Обидва незалежні,
+  // можна увімкнути один, обидва чи жодного — lib/notifyImportant.js.
+  notifyImportantViaJarvis                Boolean   @default(true)
+  notifyImportantViaTelegram              Boolean   @default(false)
+  // chat_id власника в Telegram для сповіщень (НЕ клієнтський чат) — власник сам прив'язує,
+  // написавши команду "/сповіщення" своєму підключеному боту (webhooks/telegram.js).
+  ownerTelegramChatId                     String?
+  // Окремий канал від notifyImportantViaTelegram вище: той — для системних подій
+  // (виплата дроперу, автопілот оформив ТТН), цей — пересилка КОЖНОГО нового вхідного
+  // повідомлення клієнта (з OLX/Instagram/Telegram/Prom, з усіх акаунтів) у той самий
+  // особистий Telegram власника (ownerTelegramChatId), щоб можна було відповісти прямо
+  // звідти — webhooks/telegram.js Reply на конкретне переслане повідомлення
+  // (TelegramChatRelay нижче резолвить його назад у потрібний чат/акаунт).
+  notifyIncomingChatsViaTelegram          Boolean   @default(false)
+  // Момент, коли перемикач вище ОСТАННІЙ РАЗ увімкнули (не коли бізнес створений) —
+  // routes/settings.js стампає це щоразу, коли notifyIncomingChatsViaTelegram виставляється
+  // в true. lib/telegramRelay.js пересилає лише повідомлення, реальний час яких (не час
+  // імпорту в нашу БД — OLX/Prom тягнуть заднім числом при синку) пізніший за цей момент,
+  // інакше вмикання перемикача одразу заспамило б Telegram усією історією переписок.
+  notifyIncomingChatsViaTelegramEnabledAt DateTime?
+  // Товари: аналіз перезамовлення по постачальнику (скільки реально береться в конкретного
+  // постачальника з Ринку, з урахуванням часу доставки) — вимкнено за замовчуванням, показує
+  // ще одну секцію в "Товарах", яка не всім потрібна.
+  reorderAnalysisEnabled                  Boolean   @default(false)
+  reorderLeadDays                         Int       @default(14) // "доставка з Китаю ~2 тижні" — типовий лід-тайм постачальника, можна змінити
+  reorderWindowDays                       Int       @default(30) // за скільки останніх днів рахувати швидкість продажу — власник обирає сам при вмиканні
+  // Окрема вкладка "Матеріали/подарунки" (коробки, чохли, стікери тощо) в сайдбарі — не
+  // сторінка всередині "Товарів", а власна вкладка, де основний каталог Product не показується
+  // взагалі. Вимикається за замовчуванням.
+  serviceStuffEnabled                     Boolean   @default(false)
+  // Прив'язка конкретного матеріалу до конкретного товару (напр. "цей чохол — лише під AirPods
+  // Pro 2") — раніше був один загальний перемикач на всіх, тепер вмикається ОКРЕМО по кожній
+  // категорії матеріалів (не у всіх категорій однакова ситуація: чохли зазвичай прив'язані до
+  // моделі, а коробки — ні). Список імен категорій (підмножина supplyCategories нижче), для
+  // яких дозволено прив'язати конкретний товар.
+  supplyBindableCategories                String[]  @default([])
+  // Список категорій матеріалів (Коробка/Чохол/тощо) у вкладці "Матеріали" — власник сам додає й
+  // прибирає варіанти під себе (не у всіх однаковий набір), тому це не hardcoded enum, а
+  // редагований список на бізнесі. Стартовий набір — ті самі 5, що були раніше вшиті в код.
+  supplyCategories                        String[]  @default(["Коробка", "Чохол", "Стікер зовні", "Стікер всередині", "Інше"])
+
+  products                Product[]
+  chats                   Chat[]
+  orders                  Order[]
+  integrations            Integration[]
+  marketplaceListings     MarketplaceListing[]
+  sentMessages            MarketplaceMessage[]     @relation("SentMessages")
+  receivedMessages        MarketplaceMessage[]     @relation("ReceivedMessages")
+  transactions            Transaction[]
+  jarvisMessages          JarvisMessage[]
+  telegramChatRelays      TelegramChatRelay[]
+  dealsAsSupplier         MarketplaceDeal[]        @relation("DealSupplier")
+  dealsAsDropper          MarketplaceDeal[]        @relation("DealDropper")
+  reviewsGiven            MarketplaceReview[]      @relation("ReviewFrom")
+  reviewsReceived         MarketplaceReview[]      @relation("ReviewTo")
+  feedback                Feedback[]
+  members                 Member[]
+  notifications           Notification[]
+  activityLogs            ActivityLog[]
+  follows                 MarketplaceFollow[]      @relation("FollowFrom")
+  followedBy              MarketplaceFollow[]      @relation("FollowTo")
+  supplyItems             SupplyItem[]
+  notes                   Note[]
+  websiteEvents           WebsiteEvent[]
+  productMatchCorrections ProductMatchCorrection[]
+  winbackFlags            WinbackFlag[]
+
+  @@index([ownerGroupId])
+}
+
+// Менеджер — окремий логін, доступний власнику бізнесу через запрошення поштою
+// (вкладка "Налаштування" → "Команда"). НЕ має доступу до Налаштувань/Інтеграцій/
+// керування командою незалежно від прапорців нижче — це навмисне обмеження, щоб
+// менеджер не міг підвищити собі права чи запросити інших. passwordHash/name/status
+// заповнюються лише після прийняття запрошення (accept-invite), до того — "pending".
+model Member {
+  id            String   @id @default(cuid())
+  businessId    String
+  business      Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  email         String   @unique
+  name          String?
+  passwordHash  String?
+  inviteToken   String?  @unique
+  status        String   @default("pending") // pending | active
+  canChats      Boolean  @default(false)
+  canProducts   Boolean  @default(false)
+  canNovaPoshta Boolean  @default(false)
+  canMarket     Boolean  @default(false)
+  canFinance    Boolean  @default(false)
+  canJarvis     Boolean  @default(false)
+  createdAt     DateTime @default(now())
+}
+
+model Product {
+  id             String       @id @default(cuid())
+  businessId     String
+  business       Business     @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  name           String
+  price          Int // ціна продажу, грн
+  cost           Int // собівартість, грн — вводить власник бізнесу вручну
+  // Ціна, за якою власник віддає товар СВОЇМ дроперам (партнерам, які перепродають від
+  // свого імені) — не плутати з MarketplaceListing.dropPrice (та для чужих бізнесів на
+  // Ринку). Опційне: заповнюється, лише якщо власник реально працює з дроперами. Дає AI
+  // (аналіз партнерських чатів) і самому власнику структурний орієнтир, скільки з
+  // накладеного платежу — його частка, а скільки — маржа дропера, без здогадок по тексту
+  // переписки.
+  dropPrice      Int?
+  // Оптові ціни за кількістю ("сходинки"): [{ minQty, price }], ціна за 1 шт від
+  // qty >= minQty. Необов'язково — заповнюється, лише якщо власник реально продає
+  // оптом. Той самий принцип, що MarketplacePriceTier для Ринку, але тут JSON (свій
+  // товар, немає join-потреби між бізнесами) — той самий підхід, що вже є для
+  // externalIds/savedRecipient нижче в схемі.
+  wholesaleTiers Json?
+  // Кількість на складі — вводить власник вручну; автоматично зменшується на 1 при
+  // переході замовлення в статус "видано" (синхронізація з Новою Поштою). Може піти
+  // в мінус, якщо продали більше, ніж завели на складі, — це чесний сигнал перепродажу,
+  // а не помилка, тож не обмежуємо знизу нулем.
+  stock          Int          @default(0)
+  // Вільний текст — реальний постачальник (напр. "Китай, завод №1"), не плутати з
+  // sourceListingId (той — інший бізнес на "Ринку" CRM). Потрібен саме для аналізу
+  // перезамовлення (routes/products.js GET /reorder-analysis), коли товар закуповується
+  // самостійно, а не береться на дроп усередині CRM.
+  supplierName   String?
+  // Артикул/код товару — вводить власник вручну (Товари → редагування) АБО підтягується
+  // з даних замовлення платформи (services/prom.js — order.products[].sku, services/kasta.js
+  // — ordered_items[].supplier_code). Використовується для зіставлення товару в замовленні з
+  // каталогом ТОЧНІШЕ за назву — на відміну від імені, артикул той самий на різних
+  // платформах для одного й того ж фізичного товару. @@unique НЕ ставимо: артикул може бути
+  // порожнім (більшість існуючих товарів на момент введення поля) або, теоретично, збігтись
+  // у двох різних товарів через людську помилку — це не має ламати створення/редагування.
+  article        String?
+  // Товар-заглушка "Невизначений товар" — рівно ОДИН на бізнес (lib/placeholderProduct.js),
+  // використовується замовленнями з Prom/Rozetka/Kasta, коли позицію замовлення не вдалось
+  // зіставити з жодним товаром каталогу (ні по externalIds, ні по article). До 2026-09-18
+  // на цьому місці КОЖНЕ незматчене замовлення заводило СВІЙ ОКРЕМИЙ новий Product — і ці
+  // товари потрапляли в YML-фід (buildYmlFeed), який Prom сам періодично вичитує й СТВОРЮЄ як
+  // нові товари на реальному кабінеті клієнта. Живий інцидент на клієнті FOTONX: власник
+  // побачив на своєму Prom кілька товарів, яких сам не додавав. isPlaceholder — товар з цим
+  // прапорцем НІКОЛИ не потрапляє в жоден фід/пуш на жодну платформу (routes/products.js
+  // GET /prom-feed, POST /sync-stock) — власник бачить замовлення й може вручну виправити
+  // товар пізніше (перейменувати/дозаповнити артикул), сама CRM більше нічого не вигадує.
+  isPlaceholder  Boolean      @default(false)
+  createdAt      DateTime     @default(now())
+  orders         Order[]
+  supplyItems    SupplyItem[] // матеріали/подарунки, прив'язані саме до цього товару (SupplyItem.productId)
+
+  // Заповнено, якщо товар взято з маркетплейсу (дроп/опт від іншого бізнесу)
+  sourceListingId String?
+  sourceListing   MarketplaceListing? @relation(fields: [sourceListingId], references: [id])
+
+  // Зворотне: власні лістинги НА Ринку, які беруть "Залишок" з stock цього товару
+  // (MarketplaceListing.stockProductId) — щоб покупці бачили реальну кількість, а не
+  // застигле число, вписане вручну при створенні лістингу.
+  stockForListings MarketplaceListing[] @relation("ListingStockProduct")
+
+  // Зв'язок з оголошенням на зовнішньому майданчику — { prom: "12345", olx: "67890" }.
+  // Json, а не окрема таблиця, за тим самим підходом, що вже використаний для
+  // Chat.savedRecipient: пара товар <-> майданчик, без потреби в join-запитах чи
+  // окремій моделі під два необов'язкових поля.
+  externalIds Json?
+
+  // Довідкове фото товару — допомагає правильно впізнати товар при імпорті з зашумлених
+  // постів платформ (Telegram-пости з преміум-емодзі, див. services/platformImport.js) і,
+  // у перспективі, для звірки товару з фото в чаті через AI vision. Зберігаємо байти прямо
+  // в Postgres — у проєкті ще немає жодного зовнішнього сховища картинок (cloudinary/s3
+  // тощо), і додавати нову зовнішню залежність заради єдиного фото на товар — це overkill.
+  // Навмисно НІКОЛИ не включаємо в основний список товарів (routes/products.js GET /) —
+  // там фігурує лише прапорець hasPhoto, самі байти віддаються окремим ендпоінтом
+  // GET /:id/photo, щоб не роздувати payload списку товарів.
+  photo         Bytes?
+  photoMimeType String?
+  // Останнє значення складу, яке вдало запушили на платформи (services/stockPush.js) — щоб
+  // автопуш слав лише змінені товари, а не весь каталог щоразу. null — ще не пушили.
+  stockPushedValue Int?
+}
+
+model Chat {
+  id             String    @id @default(cuid())
+  businessId     String
+  business       Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  source         String // "instagram" | "telegram"
+  externalId     String // chat_id / conversation_id з боку Instagram чи Telegram API
+  name           String // username / ім'я профілю
+  phone          String? // якщо клієнт лишив номер — головний ключ для ручного звʼязування IG+TG
+  igUsername     String? // юзернейм з Instagram Graph API — ключ для автозлиття, коли Meta видає одному акаунту різні IGSID
+  tag            String    @default("Нове") // Нове | В переписці | Оформлено | Оплачено | Відмова
+  category       String    @default("client") // "client" (клієнт) | "partner" (дропер/співпраця)
+  aiNote         String? // підказка від AI (наприклад: підозра на помилковий тег, потрібна виплата)
+  // true, якщо останній AI-аналіз (analyzeChat) знайшов розбіжність тегу з переписко — визначає
+  // колір висновку в aiNote на фронті (амбер-попередження проти нейтрального "все гаразд").
+  aiMismatch     Boolean   @default(false)
+  lastMessage    String?
+  lastMessageAt  DateTime?
+  // true, якщо чат прийшов через Telegram Business (business_message) — тоді відповідь
+  // треба слати з business_connection_id. Звичайні чати напряму з ботом (message,
+  // напр. /start) не належать бізнес-з'єднанню — business_connection_id для них
+  // ламає sendMessage помилкою BUSINESS_PEER_USAGE_MISSING.
+  viaBusiness    Boolean   @default(false)
+  // Чат прибрано зі списку вручну (замовлення закрите й оплачене). Знімається автоматично,
+  // щойно клієнт напише знову — тоді чат повертається нагору як непрочитаний.
+  archived       Boolean   @default(false)
+  // Чат видалено з CRM НАЗАВЖДИ вручну (спам/не бізнес-переписка — друзі і т.д.). На відміну
+  // від archived, нове вхідне повідомлення це НЕ знімає — вебхуки (telegram.js/instagram.js/
+  // olx.js) скидають лише archived, blocked лишається чіпаним тільки через POST .../unblock.
+  blocked        Boolean   @default(false)
+  createdAt      DateTime  @default(now())
+  // ПІБ/телефон/місто/відділення отримувача, підтверджені при останньому створенні ТТН
+  // (create_ttn) для цього чату. Без цього Jarvis мусив би щоразу заново вишукувати ці дані
+  // в сирій переписці навіть для повторного клієнта — тепер він їх "пам'ятає" й перевикористовує.
+  // Форма: { firstName, lastName, phone, cityRef, cityName, warehouseRef, warehouseDescription }
+  savedRecipient Json?
+
+  // Автопілот (services/aiAutopilot.js) призупиняється для цього чату, щойно власник сам
+  // написав повідомлення вручну — щоб ШІ не писав одночасно/наперекір людині. Знімається,
+  // лише коли власник сам знову вмикає автопілот для джерела в налаштуваннях вкладки "Чати".
+  aiAutoReplyPaused Boolean   @default(false)
+  // Скільки разів автопілот уже надсилав м'яке нагадування цьому чату (aiNudgeEnabled) —
+  // ліміт спроб, щоб не спамити того самого ліда нескінченно.
+  nudgeAttempts     Int       @default(0)
+  lastNudgeAt       DateTime?
+
+  // Яке САМЕ оголошення Meta привело цю розмову (2026-08-27, для AdsAI — CLAUDE.md/ai-ads-saas,
+  // "Атрибуція з Instagram Direct через CRM"). Заповнюється РІВНО РАЗ, у момент СТВОРЕННЯ чату
+  // (webhooks/instagram.js handleIncomingMessage), з referral.ad_id першого вхідного повідомлення —
+  // тобто це FIRST-TOUCH: якщо клієнт написав з реклами, а через тиждень повернувся органічно,
+  // referralAdId лишається тим самим, першим оголошенням, яке РЕАЛЬНО привело людину, а не
+  // перезаписується останнім дотиком. referralRef — довільний рядок (campaign/ad_set label),
+  // який рекламодавець сам міг задати в налаштуваннях кнопки — не завжди присутній.
+  // Обидва null для переписки БЕЗ рекламного джерела (людина написала сама, органічно) — це
+  // нормальний, найчастіший випадок, не помилка запису.
+  referralAdId String?
+  referralRef  String?
+
+  // Який САМЕ Integration-акаунт завів цей чат — потрібно лише коли для одного "source" може
+  // існувати кілька підключених акаунтів (мультиакаунт OLX): без цього немає як знати, з якого
+  // з N акаунтів відповідати клієнту (chatMessaging.js sendChatMessage). Nullable і onDelete:
+  // SetNull — старі чати (до цієї фічі) чи чат після видалення акаунту лишаються в історії без
+  // прив'язки, просто без мітки акаунту в UI. Для instagram/telegram/prom не заповнюється —
+  // там і так один акаунт на бізнес, sendChatMessage і далі шукає інтеграцію по businessId+type.
+  integrationId String?
+  integration   Integration? @relation(fields: [integrationId], references: [id], onDelete: SetNull)
+
+  messages       Message[]
+  orders         Order[]
+  // Ручні продажі "по дропу" (Transaction.chatId), прив'язані до співпраці з цим
+  // партнером — щоб пізніше можна було порахувати статистику "хто з дроперів
+  // скільки продав / найприбутковіший" (routes/transactions.js POST /sale).
+  transactions   Transaction[]
+  // Переслані в особистий Telegram власника сповіщення про повідомлення саме з ЦЬОГО чату
+  // (може бути кілька — кожне нове вхідне повідомлення пересилається окремо) — потрібно, щоб
+  // Reply на БУДЬ-ЯКЕ з них (не лише останнє) з'ясував, у який чат слати відповідь.
+  telegramRelays TelegramChatRelay[]
+
+  @@unique([businessId, source, externalId])
+  @@index([integrationId])
+  @@index([businessId, referralAdId])
+}
+
+model Message {
+  id                String   @id @default(cuid())
+  chatId            String
+  chat              Chat     @relation(fields: [chatId], references: [id], onDelete: Cascade)
+  direction         String // "in" (від клієнта) | "out" (від бізнесу)
+  text              String
+  read              Boolean  @default(false) // прочитане власником — стосується лише вхідних (direction "in")
+  // Ідентифікатор повідомлення від Instagram/Telegram (mid / message_id) — рятує від
+  // дублів, коли Meta шле одну подію і через messaging[], і через changes[], або
+  // повторює вебхук-доставку.
+  externalMessageId String?
+  createdAt         DateTime @default(now())
+
+  @@unique([chatId, externalMessageId])
+}
+
+// Мапа "яке саме повідомлення-сповіщення в особистому Telegram власника відповідає якому
+// чату" — заповнюється при пересилці кожного вхідного клієнтського повідомлення
+// (webhooks/olx.js, webhooks/instagram.js, webhooks/telegram.js, lib/telegramRelay.js) і
+// читається, коли власник робить Reply на це повідомлення в Telegram: без цього бот не міг
+// би знати, якому саме клієнту (і з якого акаунту, якщо їх кілька) адресована відповідь —
+// сповіщення від різних чатів приходять в один і той самий особистий чат власника.
+model TelegramChatRelay {
+  id                String   @id @default(cuid())
+  businessId        String
+  business          Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  // message_id переісланого в Telegram повідомлення (те, на яке власник відповідає Reply-ом) —
+  // НЕ те саме, що Message.externalMessageId (це id ОРИГІНАЛЬНОГО повідомлення клієнта на
+  // платформі-джерелі).
+  telegramMessageId String
+  chatId            String
+  chat              Chat     @relation(fields: [chatId], references: [id], onDelete: Cascade)
+  createdAt         DateTime @default(now())
+
+  @@unique([businessId, telegramMessageId])
+  @@index([chatId])
+}
+
+model Order {
+  id                 String    @id @default(cuid())
+  businessId         String
+  business           Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  ttn                String?   @unique // номер накладної Нової Пошти
+  // Внутрішній Ref Нової Пошти (не сам номер ЕН) — заповнюється лише коли ЕН створена напряму
+  // через API з цієї CRM (createInternetDocument). Потрібен, щоб реально скасувати ЕН на
+  // Новій Пошті (InternetDocument.delete приймає лише цей Ref, не номер ЕН).
+  npDocRef           String?
+  productId          String
+  product            Product   @relation(fields: [productId], references: [id])
+  qty                Int       @default(1) // скільки шт. основного товару (productId) в цій накладній
+  // Додаткові товари в тій самій накладній (форма "Створити ТТН" → "+"), коли одним замовленням
+  // ідуть кілька РІЗНИХ товарів — модель лишається "1 order = 1 накладна", а не переходить на
+  // повноцінні позиції-рядки, тож name дублюємо тут знімком (а не JOIN на Product), інакше
+  // видалення товару, узгодженого лише через це поле (не через productId), ламало б відображення.
+  // Формат: [{ productId, name, qty }]. null/[] — звичайне однотоварне замовлення (найчастіший
+  // випадок), як і раніше.
+  extraItems         Json?
+  chatId             String?
+  chat               Chat?     @relation(fields: [chatId], references: [id])
+  city               String?
+  // Дані отримувача, з якими РЕАЛЬНО створено ЕН (create-ttn) — раніше ніде не зберігались:
+  // ішли прямо в API Нової Пошти й губились, хоча "кому саме це відправили" явно потрібно
+  // мати в БД. Найважливіше застосування — форма "Створити ТТН" тепер може попередити
+  // власника, якщо він (чи Jarvis) вже створював накладну на цей телефон У ЦЬОМУ Ж чаті
+  // раніше (можлива випадкова повторна відправка тій самій заявці дропера, а не новому
+  // клієнту). recipientPhone — нормалізований формат 380XXXXXXXXX (lib/phone.js), не сирий
+  // ввід форми. Пишеться для БУДЬ-ЯКОЇ категорії чату (на відміну від Chat.savedRecipient) —
+  // тут нема ризику підмішати дані ІНШОГО замовлення, кожен Order — це вже одна конкретна
+  // відправка. null, доки ЕН не створена; замовлення, оформлені до появи цього поля,
+  // лишаються null назавжди — це очікувано, а не бага.
+  recipientPhone     String?
+  recipientFirstName String?
+  recipientLastName  String?
+  amount             Int // сума продажу, грн
+  // Реальний накладений платіж (те, що курʼєр фактично стягує при видачі) — НЕ дублює amount:
+  // при повній передоплаті це 0, хоча amount (сума продажу) лишається повною ціною товару.
+  // null — ще не відомо (ТТН не через API/codAmount не передали й НП ще жодного разу не
+  // синхронізувала трекінг) — тоді UI показує amount, як і раніше. Заповнюється або одразу
+  // при створенні ЕН через API (create-ttn), або першою ж синхронізацією (novaposhta.js).
+  codAmount          Int?
+  // Власник явно позначив: клієнт частково чи повністю заплатив НАПЕРЕД (поза накладеним
+  // платежем), тому codAmount свідомо МЕНШИЙ за amount — не помилка вводу. Гейтить дві речі:
+  // 1) syncForIntegration (novaposhta.js) НЕ виставляє codMismatch на цьому замовленні, коли
+  //    підтверджений codAmount з НП відрізняється від amount (без цього прапорця кожне часткове
+  //    передоплачене замовлення назавжди висіло б "потрібна ручна перевірка", хоча розбіжність
+  //    очікувана й навмисна). 2) Фронт (форма створення ТТН) вимагає amount > codAmount, поки
+  //    прапорець увімкнено — щоб власник не забув підняти оціночну вартість до повної ціни.
+  // Сам оборот/прибуток і без цього прапорця вже рахується з amount (не з codAmount) — це
+  // лише прибирає хибний сигнал "щось не так" і захищає від помилки вводу.
+  hasPrepay          Boolean   @default(false)
+  deliveryFee        Int       @default(0) // вартість доставки, грн — тягнеться з Нової Пошти
+  status             String    @default("new") // new | transit | delivered | refused
+  payoutAmount       Int? // сума виплати дроперу/партнеру, грн (тільки для замовлень від партнерських чатів)
+  payoutStatus       String    @default("pending") // pending | paid — релевантно лише коли payoutAmount задано
+  codMismatch        Boolean   @default(false) // сума накладеного платежу з Нової Пошти не збігається з amount — потрібна ручна перевірка
+  // "Прибрати зі списку" у вкладці Нова Пошта тепер архівує, а не видаляє назавжди — раніше
+  // реальне видалення віднімало замовлення з обороту/прибутку в "Огляді", хоча угода реально
+  // відбулась. Архівовані НЕ фільтруються в GET /orders/stats (лічаться в оборот як і раніше),
+  // лише ховаються зі списку в GET /orders (таблиця "Нова Пошта").
+  archived           Boolean   @default(false)
+  createdAt          DateTime  @default(now())
+  // Коли статус ВПЕРШЕ став delivered/refused (виставляється в novaposhta.js при синхронізації) —
+  // визначає, до якого періоду "Огляду" йде оборот/прибуток, а НЕ createdAt. Власник свідомо
+  // попросив: відправлене 30-го числа, а отримане/повернене 2-го наступного місяця, має рахуватись
+  // в оборот саме нового місяця, а не старого. Замовлення, що ще не резолвнулись (new/transit),
+  // не рахуються в жодному періоді, доки не отримають цю дату.
+  resolvedAt         DateTime?
+
+  // Правило складу "списати при створенні замовлення" (з 2026-09-18). true — товар уже
+  // списано зі складу в момент створення (stockDeductedAt) і НЕ списується вдруге при
+  // delivered (novaposhta.js); повертається на склад лише коли відмовну посилку відправник
+  // ФАКТИЧНО забрав назад (stockReturnedAt), а не просто коли НП виставила статус "відмова".
+  // false — старі замовлення (створені до цього правила): їх склад і далі списується при
+  // delivered, як раніше — свідомо не чіпаємо, щоб не міняти залишки клієнтів заднім числом.
+  stockOnCreate      Boolean   @default(false)
+  // Знімок того, що реально списали при створенні: [{ productId, qty }] — повертаємо на склад
+  // рівно це, а не перераховуємо (ціна/кількість/товар могли змінитись за час доставки).
+  stockDeducted      Json?
+  stockReturnedAt    DateTime?
+  // Номер ТТН зворотної доставки (НП створює її при відмові; на оригінальній ТТН лишається
+  // статус 102 і посилання LastCreatedOnTheBasisNumber з типом CargoReturn). Склад повертається,
+  // коли ЦЯ ТТН отримає статус 9/10/11 (відправник забрав), а не 7 ("прибула у відділення").
+  returnTtn          String?
+
+  // Заповнено лише для замовлень, підтягнутих автоматичною синхронізацією з маркетплейсу
+  // (Prom/OLX) — "prom" | "olx" + їхній внутрішній ID замовлення. Захищає від дублів при
+  // повторних синхронізаціях (той самий трюк, що Message.externalMessageId для Telegram/
+  // Instagram) — Postgres дозволяє скільки завгодно NULL в унікальному індексі, тож на
+  // замовлення, створені вручну в CRM (обидва поля null), обмеження не впливає.
+  externalSource  String?
+  externalOrderId String?
+
+  // Фіскальний чек, створений через Checkbox (ПРРО) — { id, status, createdAt }. Сам чек
+  // не зберігається тут повністю (HTML/QR тягнеться наживо з Checkbox при перегляді,
+  // routes/orders.js GET /:id/checkbox-receipt/html) — лише щоб знати, що чек уже є.
+  checkboxReceipt Json?
+  // Онлайн-оплата через LiqPay/Monobank — { provider, externalId, payUrl, status, createdAt,
+  // checkedAt? }. payUrl — завжди наше власне посилання (webhooks/pay.js), не пряме на
+  // LiqPay/Monobank: для LiqPay прямого шаред-лінка й не існує (лише форма), для Monobank —
+  // щоб мати один стабільний формат посилання незалежно від провайдера.
+  onlinePayment   Json?
+
+  @@unique([businessId, externalSource, externalOrderId])
+}
+
+// Накладні з кабінету Нової Пошти, які власник вручну прибрав зі списку "Посилки з
+// кабінету" (переважно вже отримані/закриті) — щоб не засмічували перегляд знову й знову,
+// адже сам список тягнеться напряму з НП, а не з наших Order.
+model NpDismissedShipment {
+  id          String   @id @default(cuid())
+  businessId  String
+  ttn         String
+  dismissedAt DateTime @default(now())
+
+  @@unique([businessId, ttn])
+}
+
+// "Видалити чат" для переписки з ринку (MarketplaceMessage) прибирає її лише в того, хто
+// натиснув — повідомлення спільні для обох сторін угоди, тож видаляти самі рядки не можна
+// (зникло б і в співрозмовника). Замість цього ховаємо для одного businessId; якщо
+// співрозмовник напише знову ПІСЛЯ hiddenAt — розмова сама повертається (як і архівовані
+// чати клієнтів), бо це вже нова інформація, а не те, що людина свідомо прибрала.
+model MarketplaceConversationHidden {
+  id              String   @id @default(cuid())
+  businessId      String
+  listingId       String
+  otherBusinessId String
+  hiddenAt        DateTime @default(now())
+
+  @@unique([businessId, listingId, otherBusinessId])
+}
+
+// Зберігає стан підключення кожного джерела (Instagram / Telegram / Нова Пошта)
+// та їхні токени/ключі. В проді значення credentials варто шифрувати перед записом.
+// Для type "website" credentials має форму { publicKey, captureOrders, captureChats,
+// captureAnalytics } — publicKey навмисно не секрет (він же в піксель-скрипті на
+// чужому сайті, як Measurement ID у Google Analytics), тож GET /api/integrations
+// віддає його на фронт, на відміну від решти полів credentials інших типів.
+model Integration {
+  id          String   @id @default(cuid())
+  businessId  String
+  business    Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  type        String // "instagram" | "telegram" | "novaposhta" | "website"
+  connected   Boolean  @default(false)
+  // Момент ПЕРШОГО підключення цього акаунту — на відміну від updatedAt нижче (той рухається
+  // при КОЖНОМУ оновленні токена/креденшлів, отже не годиться як "коли підключили"),
+  // виставляється Prisma-дефолтом лише при створенні рядка й ніколи не входить у жоден
+  // update-блок апсертів (routes/integrations.js, webhooks/*.js) — лишається незмінним.
+  // lib/telegramRelay.js використовує це як межу "не пересилати те, що прийшло ДО підключення".
+  connectedAt DateTime @default(now())
+  // Для типів з ОДНИМ можливим підключенням на бізнес (instagram/telegram/prom/...) завжди
+  // "default" — поведінка не змінилась, businessId+type й досі фактично унікальні. Для "olx" —
+  // ідентифікатор ("id" з відповіді OLX GET /users/me) конкретного OLX-акаунту, що дозволяє
+  // підключити кілька акаунтів одного типу на один бізнес (мультиакаунт OLX). Не можна просто
+  // прибрати @@unique([businessId, type]) — весь інший код (Instagram/Telegram/Prom/...) досі
+  // покладається на businessId+type як на єдине підключення.
+  accountKey  String   @default("default")
+  // Людська назва акаунту (для OLX — ім'я/назва з GET /users/me), показується у списку
+  // "Інтеграції" й у дужках біля чату, звідки прийшло повідомлення, коли акаунтів кілька.
+  label       String?
+  credentials Json?
+  chats       Chat[]
+  updatedAt   DateTime @updatedAt
+
+  @@unique([businessId, type, accountKey])
+}
+
+// Подія із зовнішнього сайту партнера, підключеного через піксель/вебхук (Integration
+// type "website", credentials.captureAnalytics). Лише "pageview" — заявки/замовлення
+// з того самого джерела стають Chat/Order напряму (webhooks/website.js), а не рядком тут.
+model WebsiteEvent {
+  id         String   @id @default(cuid())
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  type       String   @default("pageview")
+  url        String
+  referrer   String?
+  sessionId  String?
+  createdAt  DateTime @default(now())
+
+  @@index([businessId, createdAt])
+}
+
+// Спільний ринок: власники CRM виставляють товар на дроп/опт для інших власників.
+model MarketplaceListing {
+  id             String   @id @default(cuid())
+  businessId     String
+  business       Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  name           String
+  category       String   @default("Інше") // Навушники/AirPods | Одяг | Взуття | Аксесуари | Інше
+  description    String?
+  photos         String[] @default([]) // до 9 фото товару (data URL або посилання)
+  dropPrice      Int // базова дроп-ціна за 1 шт, грн
+  suggestedPrice Int? // рекомендована роздрібна ціна (РРЦ), грн — необов'язково
+  qtyAvailable   Int      @default(0)
+  active         Boolean  @default(true)
+  createdAt      DateTime @default(now())
+
+  // Опційна прив'язка до власного товару (свій каталог, "Товари") — якщо задано, "Залишок"
+  // у картці Ринку показує ЖИВИЙ Product.stock замість застиглого qtyAvailable (яке лишається
+  // фолбеком для лістингів без прив'язки або якщо товар видалили — onDelete: SetNull).
+  stockProductId String?
+  stockProduct   Product? @relation("ListingStockProduct", fields: [stockProductId], references: [id], onDelete: SetNull)
+
+  priceTiers    MarketplacePriceTier[] // додаткові знижки за більший обсяг (понад 1 шт), необов'язково
+  takenProducts Product[]
+  deals         MarketplaceDeal[]
+  messages      MarketplaceMessage[]
+}
+
+// Додаткова оптова знижка від певної кількості: "від 10 шт — 450 грн замість дроп-ціни" і т.д.
+model MarketplacePriceTier {
+  id        String             @id @default(cuid())
+  listingId String
+  listing   MarketplaceListing @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  minQty    Int // ціна діє від цієї кількості одиниць (> 1 — на 1 шт вже є dropPrice)
+  price     Int // ціна за одиницю, грн
+
+  @@unique([listingId, minQty])
+}
+
+// Повідомлення між двома бізнесами на маркетплейсі (прив'язані до конкретного лістингу)
+model MarketplaceMessage {
+  id             String             @id @default(cuid())
+  listingId      String
+  listing        MarketplaceListing @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  fromBusinessId String
+  fromBusiness   Business           @relation("SentMessages", fields: [fromBusinessId], references: [id])
+  toBusinessId   String
+  toBusiness     Business           @relation("ReceivedMessages", fields: [toBusinessId], references: [id])
+  text           String
+  read           Boolean            @default(false) // прочитане отримувачем (toBusinessId) — для непрочитаних-міток у "Переписки"
+  createdAt      DateTime           @default(now())
+}
+
+// Одна угода "взяв на дроп": від POST /:id/take до фактичного завершення співпраці.
+// Дропер (той, хто взяв) веде товар через shipped (відправив постачальнику ТТН/дані
+// відправки) -> paid (постачальник підтвердив виплату/розрахунок). Обидві сторони потім
+// можуть лишити відгук один одному — з цього рахується рейтинг надійності бізнесу.
+model MarketplaceDeal {
+  id                 String             @id @default(cuid())
+  listingId          String
+  listing            MarketplaceListing @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  supplierBusinessId String
+  supplierBusiness   Business           @relation("DealSupplier", fields: [supplierBusinessId], references: [id])
+  dropperBusinessId  String
+  dropperBusiness    Business           @relation("DealDropper", fields: [dropperBusinessId], references: [id])
+  productId          String? // товар, створений дроперу в його каталозі при взятті (Product.sourceListingId)
+  qty                Int                @default(1)
+  status             String             @default("taken") // taken | shipped | paid | cancelled
+  ttn                String? // накладна, яку дропер надсилає постачальнику як підтвердження відправки клієнту
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  reviews MarketplaceReview[]
+}
+
+// Відгук однієї сторони угоди про іншу (постачальник -> дропер або навпаки).
+// Рейтинг надійності бізнесу рахується з середнього rating усіх отриманих відгуків.
+model MarketplaceReview {
+  id             String          @id @default(cuid())
+  dealId         String
+  deal           MarketplaceDeal @relation(fields: [dealId], references: [id], onDelete: Cascade)
+  fromBusinessId String
+  fromBusiness   Business        @relation("ReviewFrom", fields: [fromBusinessId], references: [id])
+  toBusinessId   String
+  toBusiness     Business        @relation("ReviewTo", fields: [toBusinessId], references: [id])
+  rating         Int // 1-5
+  comment        String?
+  createdAt      DateTime        @default(now())
+
+  @@unique([dealId, fromBusinessId])
+}
+
+// Історія розмови власника з вбудованим асистентом (вкладка "Jarvis") — один
+// безперервний тред на бізнес. role: "user" (власник написав) | "assistant"
+// (текстова відповідь Jarvis) | "tool" (запис про виконану дію — для показу в UI,
+// що саме він зробив, напр. "Створив ТТН 2045...").
+model JarvisMessage {
+  id         String   @id @default(cuid())
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  role       String // "user" | "assistant" | "tool"
+  text       String
+  toolName   String? // заповнено лише для role="tool" — яку дію виконано
+  // Яка модель відповіла (лише role="assistant"): "claude" (Jarvis) | "groq" (DUM-E,
+  // тестовий безкоштовний "молодший" помічник — той самий робот-лаборант Тоні Старка,
+  // тільки значно слабший за Jarvis).
+  model      String?
+  createdAt  DateTime @default(now())
+}
+
+// Повідомлення від власника CRM через вкладку "Налаштування" — баг-репорт або
+// пропозиція функції. Читає власник продукту (Джарвіс/розробник) вручну і реагує:
+// баг фіксить, пропозицію обговорює з власником перед реалізацією.
+model Feedback {
+  id         String   @id @default(cuid())
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  type       String // "bug" | "idea"
+  text       String
+  status     String   @default("new") // new | seen | done
+  createdAt  DateTime @default(now())
+}
+
+// Трекінг холодної розсилки продавцям OLX ("спробуйте нашу CRM") — НЕ прив'язано
+// до Business, це платформенна річ власника (той самий периметр, що й /platform-admin,
+// той самий ADMIN_PANEL_TOKEN). sellerId — унікальний ID продавця з URL його профілю
+// (/uk/list/user/<sellerId>/), а НЕ нік: ніки на OLX повторюються, тому звірка йде по ID.
+// Пише й читає браузерне розширення (content-script на сторінках olx.ua) через
+// routes/platformAdmin.js — щоб власник одразу бачив на сторінці продавця, чи вже писав.
+model OlxOutreachContact {
+  id          String   @id @default(cuid())
+  sellerId    String   @unique
+  sellerUrl   String
+  nickname    String?
+  note        String?
+  contactedAt DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+// Черга лідів, знайдених автоматичним фоновим пошуком по OLX (див. crm-app CLAUDE.md /
+// пам'ять "loop-пошук клієнтів"). Пошук і чернетка тексту — повністю автоматичні (публічні
+// сторінки OLX, логін не потрібен); САМЕ ВІДПРАВЛЕННЯ — ніколи звідси автоматично, лише
+// власник у живому чаті з Claude підтверджує кожен лід окремо (правило з 2026-08-12: ніколи
+// не батчем). status: "pending" (свіжий, ще не переглянутий) → "approved" (власник сказав
+// "так" на цього ліда) → "sent" (повідомлення реально відправлено) | "rejected" (пропустити,
+// не пропонувати знову). sellerId унікальний — той самий продавець не дублюється в черзі.
+model OlxLead {
+  id           String   @id @default(cuid())
+  sellerId     String   @unique
+  sellerUrl    String
+  nickname     String?
+  adTitle      String? // назва оголошення, за яким знайдено — для контексту в панелі
+  category     String? // напр. "Одяг", "Взуття", "Навушники" — яка секція пошуку дала цей лід
+  draftMessage String   @db.Text
+  status       String   @default("pending") // pending | approved | rejected | sent
+  foundAt      DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}
+
+// "Червона позначка" для власника платформи: клієнт давно не заходив у CRM (services/
+// winback.js), АЛЕ автоматично написати йому нічим — немає ні email, ні підключеного
+// Telegram (ні telegramChatId від бота платформи, ні ownerTelegramChatId від власного
+// бота), лише телефон. Автоматична розсилка на "голий" номер телефону в Telegram/Viber
+// технічно неможлива без порушення правил цих платформ (не можна писати першим тому, хто
+// не написав боту сам) — тож замість листа сюди пишеться завдання "зателефонуй сам",
+// власник дзвонить і закриває (PATCH .../resolve). Один відкритий (resolvedAt=null) запис
+// на бізнес не гарантується унікальністю в БД — checkWinbackReminders() сам не створює
+// дублікат, поки є незакритий; старі закриті лишаються історією.
+model WinbackFlag {
+  id           String    @id @default(cuid())
+  businessId   String
+  business     Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  stage        Int // 1|2|3 — той самий поріг неактивності, що й Business.winbackStage
+  daysInactive Int // скільки днів без lastLoginAt на момент останнього оновлення прапорця
+  createdAt    DateTime  @default(now())
+  resolvedAt   DateTime? // власник подзвонив (або клієнт сам повернувся — checkWinbackReminders закриває автоматично)
+
+  @@index([businessId])
+}
+
+// Ручні записи витрат/доходів, які не рахуються автоматично із замовлень
+// (пакування, реклама, оренда, прямі оплати на реквізити тощо) — щоб "Чистий
+// прибуток" на Огляді був максимально точним, а не тільки з Order/Product.
+model Transaction {
+  id          String   @id @default(cuid())
+  businessId  String
+  business    Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  type        String // "expense" | "income" | "sale" — sale = ручний продаж (дохід частина)
+  amount      Int // грн, завжди додатне число — знак визначає type
+  description String
+  occurredAt  DateTime @default(now()) // дата, коли витрата/дохід фактично відбулись
+  createdAt   DateTime @default(now())
+
+  // ── Ручний продаж (type "sale" і парна витрата з тим самим saleGroupId) ───────────
+  // Один продаж = 2 записи: income (amount = сума продажу) + expense (amount = собівартість
+  // + пакування + чохол + податок), зв'язані saleGroupId. Так усі наявні звіти (KPI,
+  // tax-declaration, export) рахують правильно без змін, а список може групувати їх в один
+  // рядок «Продаж: товар ×N → прибуток».
+  saleGroupId       String? // спільний id для пари income+expense одного продажу
+  productId         String? // який товар продали (для відображення назви)
+  productName       String? // знімок назви на момент продажу (товар можуть видалити)
+  qty               Int     @default(1)
+  // Собівартість за одиницю на момент продажу (знімок product.cost) — щоб пізніша зміна
+  // ціни товару не переписувала історію прибутку.
+  costSnapshot      Int     @default(0)
+  packagingCost     Int     @default(0) // пакування, грн
+  caseCost          Int     @default(0) // чохол/кейс, грн
+  taxAmount         Int     @default(0) // податок, грн (врахований у витрати)
+  // "regular" — звичайний продаж, "drop" — дропер продав твій товар (дохід =
+  // dropPrice товару, задана у "Товарах"), "wholesale" — оптовий продаж (за
+  // кількістю/сходинками wholesaleTiers товару, або вручну).
+  saleType          String? // "regular" | "drop" | "wholesale"
+  // Довідково, НЕ впливає на прибуток (те, за скільки дропер реально продав клієнту,
+  // якщо власник вирішив це записати) — необов'язкове, з часів, коли формула ще
+  // будувалась саме на цій сумі; тепер прибуток дропу = product.dropPrice − cost.
+  dropSoldPrice     Int?
+  // Дропер, якому належить цей продаж (лише для saleType "drop") — посилання на
+  // партнерський чат (Chat.category === "partner"), щоб пізніше рахувати статистику
+  // "хто з дроперів скільки продав / найприбутковіший". Nullable/SetNull — старі
+  // продажі й видалення чату не ламають запис, лише прибирають прив'язку.
+  chatId            String?
+  chat              Chat?   @relation(fields: [chatId], references: [id], onDelete: SetNull)
+  // Додаткова інформація (напр. перелік розхідників, що пішли на продаж) — вільний текст.
+  notes             String?
+  // Структурований знімок розхідників [{ id, qty }], списаних цим продажем (той самий
+  // список, що людський текст у notes) — потрібен, щоб DELETE /api/transactions/:id міг
+  // ТОЧНО повернути їх на склад (парсити notes-текст назад було б крихко: збіг за назвою
+  // ламається, якщо є два матеріали з однаковою назвою чи назву перейменували).
+  materialsSnapshot Json?
+}
+
+// Дзвіночок-сповіщення в сайдбарі — генеричні системні події (зміна дроп-ціни в
+// постачальника, нове замовлення від AI-автопілота тощо). type — довільний рядок-категорія
+// ("market_price_change", "ai_order" ...), meta — довільні структуровані дані для показу/
+// переходу на потрібну вкладку без окремого запиту.
+model Notification {
+  id         String   @id @default(cuid())
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  type       String
+  title      String
+  body       String?
+  meta       Json?
+  read       Boolean  @default(false)
+  createdAt  DateTime @default(now())
+
+  @@index([businessId, read])
+}
+
+// Журнал дій — пишеться лише коли Business.activityLogEnabled увімкнено (lib/activityLog.js
+// мовчки нічого не робить, якщо вимкнено). actorType розрізняє власника від конкретного
+// менеджера, бо саме "хто це зробив" — головна цінність журналу при кількох людях в команді.
+model ActivityLog {
+  id         String   @id @default(cuid())
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  actorType  String // "owner" | "member"
+  actorLabel String? // ім'я/пошта менеджера — знімок на момент дії, щоб лишався читабельним і після видалення менеджера
+  action     String // напр. "order.delete", "member.permissions_changed"
+  meta       Json?
+  createdAt  DateTime @default(now())
+
+  @@index([businessId, createdAt])
+}
+
+// Підписка на постачальника (не на конкретний лістинг) — сповіщає підписника
+// Notification'ом, коли постачальник змінює dropPrice будь-якого свого лістингу, ЯКЩО
+// підписник уже взяв цей товар на дроп (Product.sourceListingId). Обране навмисно не
+// реалізоване — власник просив саме підписку на постачальника, без списку "улюблених" товарів.
+model MarketplaceFollow {
+  id               String   @id @default(cuid())
+  businessId       String
+  business         Business @relation("FollowFrom", fields: [businessId], references: [id], onDelete: Cascade)
+  targetBusinessId String
+  targetBusiness   Business @relation("FollowTo", fields: [targetBusinessId], references: [id], onDelete: Cascade)
+  createdAt        DateTime @default(now())
+
+  @@unique([businessId, targetBusinessId])
+}
+
+// Облік матеріалів/подарунків, які кладуться в посилку РАЗОМ з основним товаром, але не є
+// товаром на продаж самі по собі (власні коробки, чохли-подарунки під конкретну модель у
+// різних кольорах, стікери на коробку зовні, менші стікери всередину тощо) — власна вкладка
+// "Матеріали", вмикається Business.serviceStuffEnabled.
+model SupplyItem {
+  id             String   @id @default(cuid())
+  businessId     String
+  business       Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  name           String // напр. "Чохол-подарунок", "Стікер на коробку"
+  category       String   @default("Інше") // Коробка | Чохол | Стікер зовні | Стікер всередині | Інше
+  variant        String? // напр. колір/модель, під яку призначено ("AirPods Pro 2, чорний")
+  // Собівартість ОДНІЄЇ штуки матеріалу, грн — вводить власник. Потрібна для чесного
+  // прибутку: посилка з матеріалами коштує дорожче, ніж просто собівартість товару.
+  cost           Int      @default(0)
+  stock          Int      @default(0)
+  // Скільки штук цього матеріалу кладеться в ОДНУ посилку — 0 означає "не списувати
+  // автоматично" (просто облік вручну). >0 — при створенні ЕН (create-ttn) автоматично
+  // віднімається зі stock (lib/supplyDeduction.js), як і Product.stock при видачі замовлення.
+  qtyPerShipment Int      @default(0)
+  // Якщо задано — матеріал списується лише для замовлень САМЕ цього товару (напр. "цей чохол
+  // лише під AirPods Pro 2"), а не в кожну посилку. Дозволено проставляти лише для категорій
+  // зі списку Business.supplyBindableCategories (вкладка "Матеріали"), не всім категоріям
+  // потрібна ця складніша поведінка.
+  productId      String?
+  product        Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+  notes          String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
+
+// Нотатки — безпечний спосіб для Jarvis "розширити систему під користувача" за проханням у
+// чаті (напр. "запам'ятай список постачальників з Китаю"), без того, щоб він реально
+// редагував і передеплоював код застосунку (це вже окрема, набагато ризикованіша дія, яку
+// свідомо не автоматизуємо). create_note/list_notes/delete_note — нові тули в services/jarvis.js.
+model Note {
+  id         String    @id @default(cuid())
+  businessId String
+  business   Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  title      String?
+  text       String
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+  // Нагадування по цій нотатці — окрема функція від самого запису: власник ставить
+  // конкретний момент, коли CRM має нагадати (services/reminders.js, cron у index.js).
+  // remindAt null = нема нагадування. remindedAt — коли реально надіслали, щоб не
+  // дублювати; ставимо ДО спроби відправки (не після), щоб паралельний тик крону
+  // (кожну хвилину) не встиг підхопити той самий рядок і надіслати вдруге.
+  remindAt   DateTime?
+  remindedAt DateTime?
+  // Куди слати нагадування, коли настане час: "crm" — лише дзвіночок-сповіщення в сайдбарі;
+  // "telegram" — особистий Telegram власника (sendOwnerTelegramAlert), БЕЗ дублювання дзвіночком —
+  // власник явно обирає ОДИН канал (перемикач у "Нотатках"), а не отримує в обидва завжди.
+  // "telegram" має сенс лише коли Telegram-інтеграція підключена — фронт ховає перемикач інакше,
+  // бекенд (routes/notes.js) додатково звіряє це при збереженні.
+  remindVia  String    @default("crm")
+}
+
+// Пам'ять виправлень визначення товару з переписки (services/aiInsights.js,
+// extractRecipientInfo/voteProductIndex). Щоразу, коли власник підтверджує товар при
+// створенні ТТН із чату — фінальний вибір записується сюди, разом із тим, що спершу вгадав
+// AI (якщо вгадав не те саме — це й є реальний випадок помилки, найцінніший для навчання).
+// getCorrectionExamples (aiInsights.js) підмішує останні записи цього бізнесу в системний
+// промпт як конкретні приклади "клієнт писав так — це був САМЕ ЦЕЙ товар, а не схожий" —
+// система вчиться на власних минулих помилках цього конкретного каталогу й манери клієнтів
+// писати, замість того щоб щоразу вгадувати з нуля тим самим універсальним промптом.
+model ProductMatchCorrection {
+  id                 String   @id @default(cuid())
+  businessId         String
+  business           Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  chatId             String?
+  // Уривок переписки (клієнтські повідомлення), з якого визначався товар — обрізаний, щоб
+  // не роздувати промпт майбутніх запитів; саме той текст, що вводив в оману/підтвердився.
+  transcriptExcerpt  String
+  // Назва товару, яку спершу вибрав AI (голосуванням) — знімок тексту, а не лише id, щоб
+  // приклад лишався читабельним навіть якщо товар пізніше перейменують чи видалять.
+  aiGuessProductId   String?
+  aiGuessProductName String?
+  correctProductId   String
+  correctProductName String
+  createdAt          DateTime @default(now())
+
+  @@index([businessId, createdAt])
+}
+
+// Тимчасова діагностика (2026-09-07): живий баг, коли webhooks/instagram.js
+// resolveIntegration(entry.id) НЕ знаходить жодного збігу серед підключених Integration —
+// чат заводиться з integrationId=null (немає токена для юзернейму й на СВОГО акаунта може
+// не піти відповідь). У Render-логах це вже логується (raw payload), але інструмент читання
+// логів був зламаний саме тоді, коли це знадобилось — тому пишемо сирий recipientId сюди,
+// щоб дістати SQL-запитом замість логів. Малий обсяг (лише випадки збою, не кожен вебхук) —
+// безпечно лишити надовго як загальну діагностику мультиакаунтних збоїв, не лише для
+// Instagram цього конкретного бізнесу.
+model UnmatchedWebhookAccount {
+  id          String   @id @default(cuid())
+  source      String // "instagram" | "telegram" | "olx" | "prom" тощо
+  recipientId String // те саме значення, яким шукали Integration, і не знайшли
+  rawPayload  Json? // повний payload вебхука — щоб не гадати, яке поле насправді містить ID
+  createdAt   DateTime @default(now())
+
+  @@index([source, createdAt])
+}

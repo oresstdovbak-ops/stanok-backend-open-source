@@ -1,0 +1,11 @@
+-- AlterTable
+ALTER TABLE "Transaction" ADD COLUMN     "caseCost" INTEGER NOT NULL DEFAULT 0,
+ADD COLUMN     "costSnapshot" INTEGER NOT NULL DEFAULT 0,
+ADD COLUMN     "dropSoldPrice" INTEGER,
+ADD COLUMN     "packagingCost" INTEGER NOT NULL DEFAULT 0,
+ADD COLUMN     "productId" TEXT,
+ADD COLUMN     "productName" TEXT,
+ADD COLUMN     "qty" INTEGER NOT NULL DEFAULT 1,
+ADD COLUMN     "saleGroupId" TEXT,
+ADD COLUMN     "saleType" TEXT,
+ADD COLUMN     "taxAmount" INTEGER NOT NULL DEFAULT 0;
