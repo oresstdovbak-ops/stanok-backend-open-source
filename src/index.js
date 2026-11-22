@@ -120,6 +120,7 @@ app.use("/webhooks/monobank", monobankWebhook);
 // Публічне посилання на оплату замовлення (не /webhooks/* — клієнт відкриває це в браузері
 // сам, це не callback від стороннього сервісу) — див. коментар у webhooks/pay.js.
 app.use("/pay", payWebhook);
+app.use(require("./routes/stockPage"));
 
 // Маршрути з повними шляхами всередині (/api/jarvis/..., /api/novaposhta/..., /api/orders/:id/
 // create-ttn, ручні синки) — тому без префікса. Раніше ці ~450 рядків жили прямо в цьому файлі.

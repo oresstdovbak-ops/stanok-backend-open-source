@@ -11,6 +11,7 @@ datasource db {
 }
 
 model Business {
+  stockPage                 StockPage?
   id                        String    @id @default(cuid())
   name                      String
   // Реєстрація/логін/відновлення пароля тепер приймають ОДИН контакт замість обов'язкового
@@ -1166,4 +1167,10 @@ model UnmatchedWebhookAccount {
   createdAt   DateTime @default(now())
 
   @@index([source, createdAt])
+}
+
+model StockPage {
+  businessId String   @id
+  token      String   @unique
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
 }
