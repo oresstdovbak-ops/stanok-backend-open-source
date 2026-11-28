@@ -11,13 +11,12 @@ const { signIn: checkboxSignIn } = require("../services/checkbox");
 const router = asyncRouter();
 
 // checkbox — фіскалізація (ПРРО); liqpay/monobank/rozetkapay/novapay — онлайн-оплата
-// замовлень клієнтом (СВІЙ мерчант-акаунт бізнесу, не платформний з routes/billing.js);
+// замовлень клієнтом (СВІЙ мерчант-акаунт бізнесу);
 // rozetka/kasta/epicentr — маркетплейси, поки лише зберігають токен з кабінету продавця
 // (повний імпорт замовлень — наступний етап, за зразком prom/olx).
 const TYPES = [
   "instagram", "telegram", "prom", "olx", "novaposhta", "google_sheets", "website", "anthropic",
   "checkbox", "liqpay", "monobank", "rozetkapay", "novapay", "rozetka", "kasta", "epicentr",
-  "adsai",
 ];
 
 // Типи, для яких можна підключити КІЛЬКА акаунтів одночасно — той самий підхід, що вже
@@ -84,22 +83,6 @@ async function resolveAccountKey(businessId, type, identityField, identityValue)
   return identityValue;
 }
 
-// AdsAI — закрита бета, свідомо не для всіх бізнесів платформи одразу (не протестовано на
-// реальних клієнтах, тільки на власному акаунті власника). Той самий підхід, що ADMIN_EMAIL
-// для "перевіреного бізнеса" (routes/platformAdmin.js) — allowlist поштою через env, без
-// нової колонки в базі заради одного тестового акаунту. Коли фіча вийде з бети — прибрати
-// це обмеження й TYPES.filter нижче, більше нічого міняти не треба.
-const ADSAI_BETA_EMAILS = new Set(
-  (process.env.ADSAI_BETA_EMAILS || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean)
-);
-async function adsaiBetaAllowed(businessId) {
-  if (ADSAI_BETA_EMAILS.size === 0) return false;
-  const business = await prisma.business.findUnique({ where: { id: businessId }, select: { email: true } });
-  // email тепер необов'язковий (реєстрація приймає й телефон/Telegram) — без business?.email
-  // тут падало б з TypeError для будь-якого власника без пошти.
-  return Boolean(business?.email && ADSAI_BETA_EMAILS.has(business.email.toLowerCase()));
-}
-
 const IG_APP_ID = process.env.INSTAGRAM_APP_ID;
 const IG_APP_SECRET = process.env.INSTAGRAM_APP_SECRET;
 const IG_REDIRECT_URI = process.env.INSTAGRAM_REDIRECT_URI;
@@ -151,12 +134,7 @@ router.get("/", requireAuth, requireOwner, async (req, res) => {
   // тож це безпечно; для мультиакаунтних типів це поле нижче ігнорується (рахуємо accounts).
   const byType = Object.fromEntries(rows.map((r) => [r.type, r]));
 
-  // "adsai" — закрита бета: для бізнесів поза allowlist рядок узагалі не потрапляє у
-  // відповідь, тож фронт (App.jsx) його й не малює — не просто "не підключено", а невидимий.
-  const showAdsai = await adsaiBetaAllowed(req.businessId);
-  const visibleTypes = TYPES.filter((t) => t !== "adsai" || showAdsai);
-
-  const result = visibleTypes.map((type) => {
+  const result = TYPES.map((type) => {
     if (MULTI_ACCOUNT_TYPES.has(type)) {
       const accounts = rows.filter((r) => r.type === type && r.connected);
       return {
@@ -188,16 +166,6 @@ router.get("/", requireAuth, requireOwner, async (req, res) => {
             captureAnalytics: Boolean(cred.captureAnalytics),
           }
         : {}),
-      // adsai: apiKey показуємо ПОВНІСТЮ (не маскований, як anthropic/checkbox) — власник
-      // має буквально скопіювати його в AdsAI при підключенні з того боку, замаскований
-      // рядок був би марним. Той самий несекретний-для-власника підхід, що publicKey вище:
-      // компрометація рівнозначна тому, хто вже має доступ до самого CRM-акаунту.
-      ...(type === "adsai" && cred?.apiKey
-        ? {
-            apiKey: cred.apiKey,
-            readApiUrl: `${BACKEND_URL}/api/adsai`,
-          }
-        : {}),
     };
   });
   res.json(result);
@@ -225,12 +193,6 @@ router.post("/:type/connect", requireAuth, requireOwner, async (req, res) => {
   if (type === "instagram") {
     return res.status(400).json({ error: "Instagram підключається кнопкою «Підключити Instagram», а не напряму" });
   }
-  // Захист на бекенді, не лише приховування рядка на фронті (GET / вище) — навіть якщо хтось
-  // прямо піде в API, поза allowlist підключити "adsai" не вийде.
-  if (type === "adsai" && !(await adsaiBetaAllowed(req.businessId))) {
-    return res.status(403).json({ error: "AdsAI ще в закритій беті" });
-  }
-
   // Ключ Anthropic перевіряємо ОДРАЗУ живим (дешевим) запитом — інакше власник дізнається
   // про друкарську помилку в ключі лише пізніше, коли Jarvis раптом мовчки почне падати чи
   // деградувати до DUM-E, і незрозуміло чому. Тут — миттєва зрозуміла відповідь.
@@ -337,18 +299,6 @@ router.post("/:type/connect", requireAuth, requireOwner, async (req, res) => {
     credentials.captureChats = existing?.credentials?.captureChats ?? false;
     credentials.captureAnalytics = existing?.credentials?.captureAnalytics ?? false;
   }
-  // adsai — двостороннє підключення до окремого продукту AdsAI (Fable 5 сам веде рекламу):
-  // ОДИН ключ обслуговує обидва напрямки — CRM шле ним оплачені замовлення в AdsAI
-  // (services/adsaiClient.js), і AdsAI цим самим ключем читає /api/adsai/* (routes/adsaiRead.js).
-  // Як publicKey вище — не перегенеровується при повторному підключенні, бо власник уже міг
-  // встановити цей ключ у AdsAI; перегенерація мовчки розірвала б з'єднання з того боку.
-  if (type === "adsai") {
-    const existing = await prisma.integration.findUnique({
-      where: { businessId_type_accountKey: { businessId: req.businessId, type: "adsai", accountKey: "default" } },
-    });
-    credentials.apiKey = existing?.credentials?.apiKey || crypto.randomBytes(24).toString("hex");
-  }
-
   // Мультиакаунтні типи (крім OLX/Instagram — у них власний OAuth-шлях, не цей роут):
   // accountKey визначаємо за стабільною ідентичністю підключення (resolveAccountKey вище),
   // а не завжди "default" — та сама ідентичність оновлює вже існуючий рядок на місці, інша

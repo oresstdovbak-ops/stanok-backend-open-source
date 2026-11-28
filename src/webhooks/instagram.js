@@ -142,12 +142,7 @@ async function handleOutgoingEcho(businessId, recipientId, text, mid) {
 // від Meta: рятує від дублів, коли одна подія приходить і через messaging[], і через
 // changes[] (трапляється навіть на "Instagram API with Instagram Login"), або коли
 // Meta повторює вебхук-доставку.
-// referral — яке оголошення привело цю розмову (2026-08-27, для AdsAI — CLAUDE.md/ai-ads-saas,
-// "Атрибуція з Instagram Direct через CRM"). Пишеться ЛИШЕ в `create` upsert'а нижче, ніколи
-// в `update` — FIRST-TOUCH: перше повідомлення заводить чат і, якщо є referral, назавжди фіксує,
-// яке оголошення реально привело людину. Наступні повідомлення того самого клієнта НЕ
-// перезаписують це поле, навіть якщо в них теж прийде referral іншого оголошення.
-async function handleIncomingMessage(businessId, integration, senderId, text, mid, referral) {
+async function handleIncomingMessage(businessId, integration, senderId, text, mid) {
   if (!senderId || !text) return;
   const externalId = String(senderId);
 
@@ -167,8 +162,6 @@ async function handleIncomingMessage(businessId, integration, senderId, text, mi
       // вже підказала, якому саме integration належить recipientId цього вебхука. Без цього
       // sendChatMessage (chatMessaging.js) не знав би, з якого саме з N акаунтів відповідати.
       integrationId: integration?.id || null,
-      referralAdId: referral?.ad_id ?? null,
-      referralRef: referral?.ref ?? null,
     },
   });
 
@@ -237,13 +230,7 @@ router.post("/", async (req, res) => {
         if (event.message?.is_echo) {
           await handleOutgoingEcho(businessId, event.recipient?.id, event.message?.text, event.message?.mid);
         } else {
-          // referral: типовий випадок (клік по рекламі → одразу повідомлення) лежить
-          // УСЕРЕДИНІ message.referral (звірено з офіційною документацією Meta,
-          // developers.facebook.com/docs/messenger-platform/reference/webhook-events/messages/,
-          // 2026-08-27); event.referral — запасний варіант для messaging_referrals
-          // (реферал БЕЗ жодного повідомлення, на нього треба окремо підписатись).
-          const referral = event.message?.referral ?? event.referral;
-          await handleIncomingMessage(businessId, integration, event.sender?.id, event.message?.text, event.message?.mid, referral);
+          await handleIncomingMessage(businessId, integration, event.sender?.id, event.message?.text, event.message?.mid);
         }
       }
       for (const change of entry.changes || []) {
@@ -252,8 +239,7 @@ router.post("/", async (req, res) => {
         if (value.message?.is_echo) {
           await handleOutgoingEcho(businessId, value.recipient?.id, value.message?.text, value.message?.mid);
         } else {
-          const referral = value.message?.referral ?? value.referral;
-          await handleIncomingMessage(businessId, integration, value.sender?.id, value.message?.text, value.message?.mid, referral);
+          await handleIncomingMessage(businessId, integration, value.sender?.id, value.message?.text, value.message?.mid);
         }
       }
     }
