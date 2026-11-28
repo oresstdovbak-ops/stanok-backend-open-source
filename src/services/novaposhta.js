@@ -3,7 +3,6 @@ const prisma = require("../lib/prisma");
 const { sendAutoShipMessage } = require("./chatMessaging");
 const { deductProductStockForOrder, restoreStockForOrder, restoreStockOnDelete } = require("../lib/productStockDeduction");
 const { notifyImportant } = require("../lib/notifyImportant");
-const { notifyAdsaiConversion } = require("../lib/adsaiClient");
 
 const NP_API_URL = "https://api.novaposhta.ua/v2.0/json/";
 
@@ -318,19 +317,6 @@ async function syncForIntegration(integration) {
       await deductProductStockForOrder(order);
     }
 
-    // AdsAI (окремий продукт, lib/adsaiClient.js) — та сама подія "гроші реально визнані",
-    // що й списання товару вище: шлемо лише коли це справжній продаж (не "refused" — відмову
-    // AdsAI не повинен бачити як конверсію).
-    if (shouldResolveNow && newStatus !== "refused") {
-      notifyAdsaiConversion(order.businessId, {
-        orderId: order.id,
-        amount: order.amount,
-        productId: order.productId,
-        qty: order.qty,
-        extraItems: order.extraItems,
-        chatId: order.chatId,
-      }).catch((err) => console.warn(`[novaposhta] notifyAdsaiConversion не вдалось:`, err.message));
-    }
   }
 
   return { updated };

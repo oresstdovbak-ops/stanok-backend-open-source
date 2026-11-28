@@ -16,18 +16,13 @@ const reportsRouter = require("./routes/reports");
 const notificationsRouter = require("./routes/notifications");
 const adminRouter = require("./routes/admin");
 const platformAdminRouter = require("./routes/platformAdmin");
-const leadBotRouter = require("./routes/leadBot");
-const leadSendBotRouter = require("./routes/leadSendBot");
 const supplyItemsRouter = require("./routes/supplyItems");
 const securityRouter = require("./routes/security");
 const notesRouter = require("./routes/notes");
-const billingRouter = require("./routes/billing");
 const importCrmRouter = require("./routes/importCrm");
-const adsaiReadRouter = require("./routes/adsaiRead");
 const telegramWebhook = require("./webhooks/telegram");
 const instagramWebhook = require("./webhooks/instagram");
 const websiteWebhook = require("./webhooks/website");
-const monobankWebhook = require("./webhooks/monobank");
 const payWebhook = require("./webhooks/pay");
 const prismaClient = require("./lib/prisma");
 
@@ -97,26 +92,14 @@ app.use("/api/reports", reportsRouter);
 app.use("/api/notifications", notificationsRouter);
 app.use("/api/admin", adminRouter);
 app.use("/api/platform-admin", platformAdminRouter);
-app.use("/api/lead-bot", leadBotRouter);
-// Навмисно ОКРЕМИЙ верхньорівневий шлях, не "/api/lead-bot/send" — інакше запит спершу
-// впав би в leadBotRouter вище (router.use(requireLeadBotToken) спрацьовує для БУДЬ-якого
-// підшляху під /api/lead-bot ще до перевірки конкретних роутів) і повертав би 401 з іншим
-// токеном, так і не діставшись цього роутера.
-app.use("/api/lead-send-bot", leadSendBotRouter);
 app.use("/api/supply-items", supplyItemsRouter);
 app.use("/api/security", securityRouter);
 app.use("/api/notes", notesRouter);
-app.use("/api/billing", billingRouter);
 app.use("/api/import", importCrmRouter);
-// AdsAI (окремий продукт) — read-only, власна авторизація ключем всередині роута, НЕ
-// requireAuth/JWT власника (routes/adsaiRead.js).
-app.use("/api/adsai", adsaiReadRouter);
-
 // --- Вебхуки, куди Telegram/Instagram шлють вхідні повідомлення ---
 app.use("/webhooks/telegram", telegramWebhook);
 app.use("/webhooks/instagram", instagramWebhook);
 app.use("/webhooks/website", websiteWebhook);
-app.use("/webhooks/monobank", monobankWebhook);
 // Публічне посилання на оплату замовлення (не /webhooks/* — клієнт відкриває це в браузері
 // сам, це не callback від стороннього сервісу) — див. коментар у webhooks/pay.js.
 app.use("/pay", payWebhook);

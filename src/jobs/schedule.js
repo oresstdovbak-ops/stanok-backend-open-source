@@ -16,9 +16,6 @@ const { importPromChatMessages } = require("../services/promChat");
 const { importOlxMessages } = require("../services/olx");
 const { runNudgeSweep } = require("../services/aiNudge");
 const { checkDueReminders } = require("../services/reminders");
-const { checkWinbackReminders } = require("../services/winback");
-const { evaluateSignupRisk, findRecheckCandidateIds } = require("../lib/signupRisk");
-const { chargeWalletCard } = require("../lib/monobank");
 const prismaClient = require("../lib/prisma");
 
 // День/ніч для часто-опитувальних крон-задач нижче. Neon (безкоштовний тариф) рахує ЧАС, поки
@@ -58,18 +55,6 @@ cron.schedule("* * * * *", async () => {
   }
 });
 
-// Win-back нагадування неактивним клієнтам CRM (services/winback.js) — раз/добу зранку
-// (09:00 серверного часу), денної точності достатньо — на відміну від нагадувань по
-// нотатках вище, тут нема конкретної хвилини, яку ставив власник.
-cron.schedule("0 9 * * *", async () => {
-  try {
-    const result = await checkWinbackReminders();
-    if (result.sent > 0 || result.flagged > 0) console.log("Winback reminders:", result);
-  } catch (err) {
-    console.error("Winback reminders check failed:", err.message);
-  }
-});
-
 // Автоматична синхронізація статусів Нової Пошти кожні 15 хвилин
 cron.schedule("* * * * *", async () => {
   if (!shouldPoll(15)) return;
@@ -100,55 +85,6 @@ cron.schedule("* * * * *", async () => {
     }
   } catch (err) {
     console.error("Stock auto-push sweep failed:", err.message);
-  }
-});
-
-// Перерахунок антифрод-прапорців (lib/signupRisk.js) для ще неоплачених свіжих бізнесів —
-// раз на 30 хв, а не за кожним підключенням товару/інтеграції (routes/products.js,
-// routes/integrations.js лишаються без змін). Ловить сигнали, яких не було на момент
-// реєстрації (товари завела пізніше, підключила інтеграцію) з невеликою затримкою — прийнятно
-// для ручної перевірки на /platform-admin, не для гейту в реальному часі.
-cron.schedule("* * * * *", async () => {
-  if (!shouldPoll(30)) return;
-  try {
-    const ids = await findRecheckCandidateIds();
-    for (const id of ids) {
-      await evaluateSignupRisk(id).catch((err) => console.error(`signupRisk recheck ${id} failed:`, err.message));
-    }
-  } catch (err) {
-    console.error("signupRisk recheck sweep failed:", err.message);
-  }
-});
-
-// Щомісячне повторне списання підписки (монобанк-еквайринг НЕ робить це сам — з'ясовано живою
-// перевіркою 2026-09-06, lib/monobank.js) — раз на 6 годин перевіряємо, у кого підійшов
-// subscriptionRenewsAt, і самі просимо монобанк списати зі збереженої картки (той самий вебхук
-// webhooks/monobank.js підтвердить результат — тут лише ІНІЦІЮЄМО спробу, нічого не пишемо
-// в БД синхронно).
-cron.schedule("0 */6 * * *", async () => {
-  try {
-    const due = await prismaClient.business.findMany({
-      where: {
-        subscriptionActive: true,
-        subscriptionRenewsAt: { lte: new Date() },
-        monobankCardToken: { not: null },
-      },
-      select: { id: true, monobankCardToken: true },
-    });
-    for (const business of due) {
-      try {
-        await chargeWalletCard({
-          cardToken: business.monobankCardToken,
-          amountUah: Number(process.env.SUBSCRIPTION_PRICE_UAH) || 299,
-          webHookUrl: `${process.env.BACKEND_URL || "http://localhost:4000"}/webhooks/monobank/invoice`,
-        });
-      } catch (err) {
-        console.error(`monobank renewal charge failed for business ${business.id}:`, err.message);
-      }
-    }
-    if (due.length > 0) console.log(`Monobank renewal sweep: ${due.length} businesses charged`);
-  } catch (err) {
-    console.error("monobank renewal sweep failed:", err.message);
   }
 });
 
@@ -344,23 +280,5 @@ cron.schedule("0 3 * * *", async () => {
     if (result.written > 0) console.log("Leads report Google Sheets write:", result);
   } catch (err) {
     console.error("Leads report Google Sheets write failed:", err.message);
-  }
-});
-
-// Прибирає покинуті гостьові бізнеси (routes/auth.js POST /guest, реклама CRM 2026-09-13) —
-// той, хто зайшов з реклами й нічого так і не "закріпив" реєстрацією (POST
-// /complete-registration), інакше назавжди лишався б порожнім рядком у БД. 14 днів — з запасом
-// проти "повернувся через тиждень доробити" (той самий localStorage-токен на тому ж пристрої
-// й далі відкриває саме цей бізнес). onDelete: Cascade в schema.prisma сам чистить усі
-// пов'язані товари/чати/замовлення цього businessId.
-cron.schedule("0 4 * * *", async () => {
-  try {
-    const cutoff = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
-    const result = await prismaClient.business.deleteMany({
-      where: { isGuest: true, createdAt: { lt: cutoff } },
-    });
-    if (result.count > 0) console.log("Abandoned guest businesses cleanup:", result.count);
-  } catch (err) {
-    console.error("Guest businesses cleanup failed:", err.message);
   }
 });

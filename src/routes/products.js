@@ -11,11 +11,9 @@ const { buildImportPlan, applyImportPlan, compareStock, aiMatchProducts, linkPro
 const { gatherImportCandidates, importFromLink, normalizeName } = require("../services/platformImport");
 const { logActivity } = require("../lib/activityLog");
 const { syncListingActiveForStock } = require("../lib/marketplaceListingSync");
-const { markActivationOnce } = require("../lib/adConversions");
 const { nonNegativeInt } = require("../lib/requestGuards");
 
 const router = asyncRouter();
-const FRONTEND_URL = process.env.FRONTEND_URL || "http://localhost:5173";
 
 // GET /api/products/prom-feed/:businessId?token=... — публічний (без JWT) YML-фід каталогу,
 // який сам Prom періодично вичитує після POST /products/import_url (services/prom.js). Токен —
@@ -253,9 +251,6 @@ router.post("/", requirePermission("products"), async (req, res) => {
     },
   });
   await logActivity(req, "product.create", { productId: product.id, name: product.name, price: product.price, cost: product.cost });
-  // Activation-подія рекламних пікселів (lib/adConversions.js) — перший товар АБО перше
-  // замовлення (orders.js) бізнесу, що раніше, 50% ваги ліда. Best-effort, не блокує відповідь.
-  markActivationOnce(req.businessId, FRONTEND_URL, req.ip, req.headers["user-agent"]).catch((err) => console.error("markActivationOnce error:", err.message));
   res.status(201).json(product);
 });
 

@@ -10,8 +10,6 @@ const { ORDER_PRODUCT_SELECT, periodStart, previousPeriodRange, computePeriodFin
 const { createSaleReceipt, fetchReceiptHtml } = require("../services/checkbox");
 const { buildPayCheckout, checkStatus: checkLiqpayStatus } = require("../lib/liqpay");
 const { createInvoice: createMonoInvoice, checkInvoiceStatus } = require("../services/monobank");
-const { notifyAdsaiConversion } = require("../lib/adsaiClient");
-const { markActivationOnce } = require("../lib/adConversions");
 const { reserveStockForOrder, restoreStockForOrder, restoreStockOnDelete } = require("../lib/productStockDeduction");
 const { withLock, nonNegativeInt, RequestError } = require("../lib/requestGuards");
 const { labelUrlForMany, fetchLabelPdf, sendPdf } = require("../lib/npLabels");
@@ -97,9 +95,6 @@ router.post("/", requirePermission("chats"), async (req, res) => {
   }
 
   await logActivity(req, "order.create", { orderId: order.id, product: product.name, amount: order.amount, ttn: order.ttn });
-  // Activation-подія рекламних пікселів (lib/adConversions.js) — перше замовлення АБО перший
-  // товар (products.js) бізнесу, що раніше, 50% ваги ліда. Best-effort, не блокує відповідь.
-  markActivationOnce(req.businessId, FRONTEND_URL, req.ip, req.headers["user-agent"]).catch((err) => console.error("markActivationOnce error:", err.message));
   res.status(201).json(order);
 });
 
@@ -275,7 +270,7 @@ router.get("/print-labels-all", requirePermission("novaposhta"), async (req, res
 // GET /api/stats?period=day|week|month
 // Це серце "Огляду": оборот, собівартість, загальні витрати, чистий прибуток, % відмов.
 // Рахується з реальних Order+Product плюс ручні записи (Transaction) — власнику бізнесу
-// нічого рахувати вручну, крім того, що справді не автоматизується (пакування, реклама тощо).
+// нічого рахувати вручну, крім того, що справді не автоматизується (пакування, оренда тощо).
 router.get("/stats", async (req, res) => {
   const period = req.query.period || "month";
   const start = periodStart(period);
@@ -478,19 +473,6 @@ router.post("/:id/payment-status", requirePermission("finance"), async (req, res
     data: { onlinePayment: { ...order.onlinePayment, status, checkedAt: new Date().toISOString() } },
     include: { product: { select: ORDER_PRODUCT_SELECT }, chat: true },
   });
-
-  // AdsAI (окремий продукт, lib/adsaiClient.js) — щойно підтверджена онлайн-оплата теж
-  // "гроші реально визнані", той самий сигнал, що НП-резолюція в services/novaposhta.js.
-  if (status === "success") {
-    notifyAdsaiConversion(req.businessId, {
-      orderId: updated.id,
-      amount: updated.amount,
-      productId: updated.productId,
-      qty: updated.qty,
-      extraItems: updated.extraItems,
-      chatId: updated.chatId,
-    }).catch((err) => console.warn(`[orders] notifyAdsaiConversion не вдалось:`, err.message));
-  }
 
   res.json(updated);
 });

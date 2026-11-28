@@ -8,8 +8,6 @@ const { sendResetPasswordEmail } = require("../services/email");
 const { rateLimit } = require("../lib/rateLimit");
 const { classifyContact, contactWhere } = require("../lib/contact");
 const platformAuthBot = require("../lib/platformAuthBot");
-const { evaluateSignupRisk } = require("../lib/signupRisk");
-const { fireLeadEvent, markSoftLeadOnce, markEngagedVisitOnce, LEAD_VALUE_UAH } = require("../lib/adConversions");
 
 const FRONTEND_URL = process.env.FRONTEND_URL || "http://localhost:5173";
 
@@ -28,12 +26,6 @@ const telegramLinkLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 10, messa
 // КОЖНОМУ заході без токена (новий пристрій/приватне вікно/очищена localStorage), тож звичайний
 // трафік (у тому числі спільний IP — мобільний оператор, офіс) не повинен впиратись у ліміт,
 // розрахований на ручну форму реєстрації. Все ще обмежено — це публічний ендпоінт, що пише в БД.
-const guestLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 30, message: "Забагато спроб. Спробуй ще раз за годину або зареєструйся звичайною формою." });
-const leaveContactLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 10, message: "Забагато спроб. Спробуй ще раз за годину." });
-// Викликається мовчки фронтом (App.jsx, поріг за часом на сторінці), не людиною напряму —
-// щедріший за leaveContactLimiter (той самий підхід, що й guestLimiter вище), guard на дедуп
-// усе одно на adsEngagedVisitEventSentAt (лише один реальний виклик до Meta/TikTok на бізнес).
-const engagedVisitLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 30, message: "Забагато спроб." });
 
 // Термін дії telegramLinkCode — без нього код, якщо колись просочився б (лог, скріншот,
 // історія браузера), лишався б робочим НАЗАВЖДИ: хтось інший міг би перехопити прив'язку
@@ -94,34 +86,8 @@ function publicBusiness(business) {
     serviceStuffEnabled: business.serviceStuffEnabled,
     supplyBindableCategories: business.supplyBindableCategories,
     supplyCategories: business.supplyCategories,
-    trialEndsAt: business.trialEndsAt,
-    subscriptionActive: business.subscriptionActive,
-    subscriptionRenewsAt: business.subscriptionRenewsAt,
     isGuest: business.isGuest,
-    softContact: business.softContact,
   };
-}
-
-// Дата, до якої нова реєстрація безкоштовна. Рішення власника від 2026-09-05: 1 місяць (30
-// днів) безкоштовно без картки, далі SUBSCRIPTION_PRICE_UAH/міс (routes/billing.js). Якщо
-// заданий LAUNCH_FREE_UNTIL (.env) і він ще в майбутньому — це спільна дата для всієї
-// "хайп"-когорти й переважає дефолтні 30 днів (для платформного промо на кшталт "усім, хто
-// зареєструється до Х числа — довший безкоштовний період").
-const TRIAL_DAYS = 30;
-function computeTrialEndsAt() {
-  const launchFreeUntil = process.env.LAUNCH_FREE_UNTIL ? new Date(process.env.LAUNCH_FREE_UNTIL) : null;
-  if (launchFreeUntil && !isNaN(launchFreeUntil) && launchFreeUntil > new Date()) return launchFreeUntil;
-  return new Date(Date.now() + TRIAL_DAYS * 24 * 60 * 60 * 1000);
-}
-
-// Антифрод-перевірка після реєстрації — НЕ блокує й не затримує відповідь клієнту (fire-and-
-// forget): рахує лише зіставлення з іншими бізнесами (lib/signupRisk.js), пише прапорці, які
-// власник платформи бачить і сам вирішує на /platform-admin. Помилка тут ніколи не повинна
-// зламати саму реєстрацію.
-function checkSignupRiskInBackground(businessId) {
-  evaluateSignupRisk(businessId).catch((err) => {
-    console.error("evaluateSignupRisk error:", err.message);
-  });
 }
 
 function memberPermissions(member) {
@@ -157,19 +123,9 @@ router.post("/register", registerLimiter, async (req, res) => {
   if (existing) return res.status(409).json({ error: "Бізнес з таким контактом вже зареєстровано" });
 
   const passwordHash = await bcrypt.hash(password, 10);
-  const data = { name, passwordHash, trialEndsAt: computeTrialEndsAt() };
+  const data = { name, passwordHash };
   if (contact.type === "email") data.email = contact.value;
   if (contact.type === "phone") data.phone = contact.value;
-  // Атрибуція рекламних пікселів (lib/adConversions.js) — фронт передає fbp/fbc/ttclid, зловлені
-  // на формі реєстрації (URL-параметри рекламного кліку + кукі, які самі поставили Meta/TikTok
-  // pixel-скрипти, якщо вони підключені). Зберігаємо навіть якщо env-змінні Meta/TikTok ще не
-  // задані на бекенді — щоб не втратити атрибуцію тих, хто зареєструвався ДО того, як власник
-  // додав ключі.
-  if (req.body.fbp) data.adsFbp = String(req.body.fbp).slice(0, 200);
-  if (req.body.fbc) data.adsFbc = String(req.body.fbc).slice(0, 200);
-  if (req.body.ttclid) data.adsTtclid = String(req.body.ttclid).slice(0, 200);
-  if (req.ip) data.adsClickIp = req.ip;
-  if (req.headers["user-agent"]) data.adsClickUserAgent = String(req.headers["user-agent"]).slice(0, 500);
   // Telegram — юзернейм зберігаємо одразу (для показу в UI), але це ще НЕ підтвердження:
   // бот не може писати цьому акаунту, поки власник сам не натисне Start за посиланням
   // нижче (обмеження самого Telegram, не наше — див. коментар при Business.telegramChatId
@@ -181,14 +137,6 @@ router.post("/register", registerLimiter, async (req, res) => {
   }
 
   const business = await prisma.business.create({ data });
-  checkSignupRiskInBackground(business.id);
-
-  // Lead-подія найнижчого рівня (10% ваги, рішення власника 2026-09-10) — eventId той самий,
-  // що фронт віддає в pixelEventId і сам стріляє client-side fbq/ttq('track', ...) з ним: Meta й
-  // TikTok дедуплікують дві копії тієї самої дії (client pixel + server CAPI/Events API) за цим
-  // id, а не рахують реєстрацію двічі. Best-effort, не await'имо — не сповільнює реєстрацію.
-  const pixelEventId = req.body.eventId || crypto.randomBytes(16).toString("hex");
-  fireLeadEvent("registration", business, { value: LEAD_VALUE_UAH.registration, eventId: pixelEventId, eventSourceUrl: FRONTEND_URL });
 
   let telegramLinkUrl = null;
   if (contact.type === "telegram" && platformAuthBot.isConfigured()) {
@@ -205,52 +153,11 @@ router.post("/register", registerLimiter, async (req, res) => {
     business: publicBusiness(business),
     member: null,
     telegramLinkUrl,
-    pixelEventId,
   });
 });
 
-// POST /api/auth/guest — без тіла запиту (крім опційних fbp/fbc/ttclid/eventId атрибуції
-// кліку — той самий getAdsClickData(), що й /register). Заводить ПОРОЖНІЙ, повністю
-// автономний бізнес без email/phone/telegram і з непридатним для входу випадковим паролем —
-// власник 2026-09-13: форма логіну відсіювала майже весь трафік з реклами (ще ніхто не бачив
-// продукт, а їй уже пропонують "Увійти"). Токен одразу пускає у СПРАВЖНІЙ робочий CRM
-// (isGuest:true в publicBusiness — фронт сам показує попап "закріпи акаунт"); дані, які
-// людина встигне ввести (товари/клієнти/замовлення), лишаються на цьому ж businessId і після
-// POST /complete-registration нижче.
-router.post("/guest", guestLimiter, async (req, res) => {
-  const passwordHash = await bcrypt.hash(crypto.randomBytes(24).toString("hex"), 10);
-  const data = {
-    name: "Новий бізнес",
-    passwordHash,
-    isGuest: true,
-    trialEndsAt: computeTrialEndsAt(),
-  };
-  if (req.body.fbp) data.adsFbp = String(req.body.fbp).slice(0, 200);
-  if (req.body.fbc) data.adsFbc = String(req.body.fbc).slice(0, 200);
-  if (req.body.ttclid) data.adsTtclid = String(req.body.ttclid).slice(0, 200);
-  if (req.ip) data.adsClickIp = req.ip;
-  if (req.headers["user-agent"]) data.adsClickUserAgent = String(req.headers["user-agent"]).slice(0, 500);
-
-  const business = await prisma.business.create({ data });
-  // Антифрод-перевірку (evaluateSignupRisk) свідомо НЕ запускаємо тут — гостьовий бізнес сам
-  // по собі нічого не "здобуває" (немає власного логіну, 14-денний cron прибере, якщо
-  // покинутий), тож немає сенсу зіставляти його з іншими бізнесами на предмет trial-abuse.
-  // Реальна перевірка — на POST /complete-registration нижче, коли контакт+пароль реальні.
-
-  // Жодної Lead-події тут НЕ стріляємо (власник 2026-09-14, скасовує рішення 2026-09-13, що
-  // було тут раніше) — цей ендпоінт викликається МОВЧКИ при кожному заході без токена в
-  // localStorage: рахувати сам факт завантаження сторінки як CompleteRegistration в Meta/
-  // TikTok означає оптимізувати рекламу на подію без жодної усвідомленої дії людини (власник
-  // побачив у Ads Manager десятки "реєстрацій" поспіль з фейковими номерами телефону).
-  // fbp/fbc/ttclid/IP/UA все одно зберігаються вище на business — атрибуція НЕ втрачається,
-  // просто чекає РЕАЛЬНОЇ дії нижче: POST /complete-registration ("registration"),
-  // POST /leave-contact ("softLead"), перший товар/замовлення ("activation").
-  const token = signToken(business);
-  res.status(201).json({ token, business: publicBusiness(business), member: null });
-});
-
 // POST /api/auth/complete-registration — { name, contact, password }, лише для вже
-// автентифікованого ГОСТЬОВОГО бізнесу (POST /guest вище) — "закріплює" його справжнім
+// автентифікованого гостьового бізнесу — "закріплює" його справжнім
 // контактом+паролем, не створюючи новий businessId (усе, що гість встиг додати, лишається).
 // Той самий валідатор контакту/пароля, що й /register.
 router.post("/complete-registration", requireAuth, requireOwner, registerLimiter, async (req, res) => {
@@ -285,16 +192,6 @@ router.post("/complete-registration", requireAuth, requireOwner, registerLimiter
   }
 
   const business = await prisma.business.update({ where: { id: req.businessId }, data });
-  checkSignupRiskInBackground(business.id);
-
-  // Lead-подія рівня "реальна реєстрація" (той самий tier, що й прямий /register вище) —
-  // власник 2026-09-14: "реальна реєстрація" і "перший товар/замовлення" — РІЗНІ сигнали якості
-  // (закінчив форму ≠ почав користуватись), тому більше не діляться одним tier — "activation"
-  // тепер виключно для першого товару/замовлення (products.js/orders.js). eventId — той самий,
-  // що фронт віддає в pixelEventId і сам стріляє client-side fbq/ttq (дедуплікація client
-  // pixel + server CAPI/Events API, той самий підхід, що й /register).
-  const pixelEventId = req.body.eventId || crypto.randomBytes(16).toString("hex");
-  fireLeadEvent("registration", business, { value: LEAD_VALUE_UAH.registration, eventId: pixelEventId, eventSourceUrl: FRONTEND_URL });
 
   let telegramLinkUrl = null;
   if (contact.type === "telegram" && platformAuthBot.isConfigured()) {
@@ -305,45 +202,7 @@ router.post("/complete-registration", requireAuth, requireOwner, registerLimiter
     }
   }
 
-  res.json({ business: publicBusiness(business), telegramLinkUrl, pixelEventId });
-});
-
-// POST /api/auth/leave-contact — { contact } — для гостя, який не готовий реєструватись
-// (пароль/повна форма), але погоджується лишити контакт для РУЧНОГО зв'язку власником
-// (2026-09-13, власник: "просто втрачати їх — теж таке собі"). Навмисно БЕЗ classifyContact/
-// перевірки унікальності — це не логін-контакт, а вільний текст для дзвінка/повідомлення;
-// уникнення унікальності важливе саме тому, що інакше один вкрадений номер назавжди
-// заблокував би реальну реєстрацію ним будь-ким (lib/contact.js contactWhere тут навмисно
-// не використовується). Працює для БУДЬ-якого автентифікованого бізнесу, не лише гостя —
-// власник теж може захотіти лишити альтернативний контакт, шкоди нема.
-router.post("/leave-contact", requireAuth, leaveContactLimiter, async (req, res) => {
-  const contact = String(req.body.contact || "").trim();
-  if (!contact) return res.status(400).json({ error: "Вкажи телефон, email або Telegram" });
-  if (contact.length > 200) return res.status(400).json({ error: "Це занадто довгий контакт" });
-
-  const business = await prisma.business.update({
-    where: { id: req.businessId },
-    data: { softContact: contact },
-  });
-
-  // Середній рівень ліда (Lead, стандартна подія — не потребує налаштування Custom
-  // Conversion власником на відміну від Activation) — гість, що лишив контакт, це сильніший
-  // сигнал, ніж просто зайшов, markSoftLeadOnce гарантує рівно один раз на бізнес.
-  markSoftLeadOnce(business.id, FRONTEND_URL, req.ip, req.headers["user-agent"]);
-
-  res.json({ business: publicBusiness(business) });
-});
-
-// POST /api/auth/engaged-visit — без тіла запиту. Найслабший рівень ліда (LEAD_VALUE_UAH.
-// engagedVisit) — фронт (App.jsx) викликає це РІВНО раз за сесію, коли гість провів на сторінці
-// поріг часу з відкритою вкладкою (не миттєвий відскок бота) — не сам факт заходу (той уже
-// НЕ рахується подією, POST /guest вище, рішення власника 2026-09-14). Мета — об'єм даних для
-// Value Optimization кампанії в Meta/TikTok, поки назбираються дорожчі events (registration/
-// softLead/activation). requireAuth, а не guestLimiter-без-токена — цей ендпоінт викликається
-// вже ПІСЛЯ POST /guest, коли токен гостя вже є.
-router.post("/engaged-visit", requireAuth, engagedVisitLimiter, async (req, res) => {
-  markEngagedVisitOnce(req.businessId, FRONTEND_URL, req.ip, req.headers["user-agent"]);
-  res.json({ ok: true });
+  res.json({ business: publicBusiness(business), telegramLinkUrl });
 });
 
 // POST /api/auth/login — { contact, password }. Спочатку шукає власника (Business) за
@@ -512,7 +371,7 @@ router.post("/link-business", requireAuth, requireOwner, registerLimiter, async 
   const ownerGroupId = current?.ownerGroupId || crypto.randomBytes(12).toString("hex");
 
   const passwordHash = await bcrypt.hash(password, 10);
-  const data = { name, passwordHash, ownerGroupId, trialEndsAt: computeTrialEndsAt() };
+  const data = { name, passwordHash, ownerGroupId };
   if (contact.type === "email") data.email = contact.value;
   if (contact.type === "phone") data.phone = contact.value;
   if (contact.type === "telegram") {
